@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class RepresentativeReportPipelineTest {
+    private static final LocalDateTime WINDOW_START = LocalDate.now(DanmakuTypes.ZONE).minusDays(2).atStartOfDay();
     @TempDir Path directory;
     @Test void realProviderProjectionOnlyReadsRepresentativesAndPersistsCanonicalJson() throws Exception {
         var json=new ObjectMapper().findAndRegisterModules();var requests=new CopyOnWriteArrayList<String>();var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
@@ -55,7 +56,7 @@ class RepresentativeReportPipelineTest {
             var vectors=mock(FeedbackVectorIndex.class);when(vectors.dimension()).thenReturn(3);when(vectors.fetch(any(),anyList(),any())).thenReturn(Map.of());
             var policy=new FeedbackCompressionProperties(true,3,15000,.90,32,.75,2,3,60,.96,300,600,32768,67108864,512);
             var preparation=new FeedbackPreparationService(service,steps,objects,FeedbackPolicy.defaults(),new FeedbackClusters(null,null),FeedbackRuntimeProperties.defaults(),new FeedbackCompression(embedding,vectors,policy,json));
-            var request=new Request(new DanmakuTypes.Query(1001,LocalDateTime.of(2026,11,1,0,0),LocalDateTime.of(2026,11,2,0,0)),Set.of(Source.COMMENT,Source.DANMAKU),Grounding.VIDEO_GROUNDED,0L,10000L,FeedbackCompression.FIVE_VERSION);
+            var request=new Request(new DanmakuTypes.Query(1001,WINDOW_START,WINDOW_START.plusDays(1)),Set.of(Source.COMMENT,Source.DANMAKU),Grounding.VIDEO_GROUNDED,0L,10000L,FeedbackCompression.FIVE_VERSION);
             var run=UUID.randomUUID();FeedbackJobStore.Job job;
             try(var provider=io.opentelemetry.sdk.trace.SdkTracerProvider.builder().build()){
                 var span=provider.get("test").spanBuilder("agent.tool").startSpan();
@@ -85,7 +86,7 @@ class RepresentativeReportPipelineTest {
             assertTrue(html.indexOf("<blockquote>",topicStart)<html.indexOf("<section id='creation'>",topicStart));
             assertEquals(1,html.split("建议检查配乐和人声的平衡。",-1).length-1);
             assertTrue(html.contains("<rect class='playback-bar'"));assertFalse(html.contains("SAMPLED_FRAMES"));
-            assertFalse(html.contains("2026-11-01T00:00"));
+            assertFalse(html.contains(WINDOW_START.toString()));
             assertTrue(html.contains("<h1>这条视频，观众怎么说</h1>"));
             assertFalse(html.contains("视频 #1001"));assertFalse(html.contains("视频1001观众反馈报告"));
             for(String internal:List.of("证据成员","授权证据","分桶统计","SAMPLED_FRAMES"))assertFalse(html.contains(internal),internal);
@@ -104,5 +105,5 @@ class RepresentativeReportPipelineTest {
             assertEquals("FORBIDDEN",assertThrows(AgentException.class,()->preparation.storedReportJson(job.id(),new AccessScope("tenant","creator",Set.of()))).code());
         } finally {server.stop(0);}
     }
-    private Unit unit(int id,Source source,String text,Long likes){return new Unit((source==Source.COMMENT?"C:":"D:")+id,source,""+id,text,"",false,source==Source.DANMAKU?1000L:null,"viewer"+id,Instant.parse("2026-11-01T01:00:00Z"),likes);}
+    private Unit unit(int id,Source source,String text,Long likes){return new Unit((source==Source.COMMENT?"C:":"D:")+id,source,""+id,text,"",false,source==Source.DANMAKU?1000L:null,"viewer"+id,WINDOW_START.plusHours(9).atZone(DanmakuTypes.ZONE).toInstant(),likes);}
 }

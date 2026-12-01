@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class FeedbackRerankWorkflowTest {
+    private static final LocalDateTime WINDOW_START = LocalDate.now(DanmakuTypes.ZONE).minusDays(2).atStartOfDay();
     @TempDir Path directory;
 
     @Test void reportAdviceRequiresReferencesFromItsOwnConfirmedTopic() throws Exception {
@@ -128,7 +129,7 @@ class FeedbackRerankWorkflowTest {
             var rows=new ArrayList<Unit>();
             for(int bucket=0;bucket<5;bucket++)for(int i=0;i<6;i++){
                 int id=bucket*6+i+1;
-                rows.add(new Unit("C:"+id,Source.COMMENT,""+id,"方向"+bucket+"有具体体验"+i+"观众描述了具体内容和感受".repeat(3),"",false,null,"viewer"+id,Instant.parse("2026-11-01T01:00:00Z"),10L));
+                rows.add(new Unit("C:"+id,Source.COMMENT,""+id,"方向"+bucket+"有具体体验"+i+"观众描述了具体内容和感受".repeat(3),"",false,null,"viewer"+id,WINDOW_START.plusHours(9).atZone(DanmakuTypes.ZONE).toInstant(),10L));
             }
             FeedbackSnapshotPort source=new FeedbackSnapshotPort(){
                 public void authorize(AccessScope scope,long video){
@@ -153,7 +154,7 @@ class FeedbackRerankWorkflowTest {
                     FeedbackRuntimeProperties.defaults(),compression);
             prep.configureRerank(true,new QwenFeedbackReranker(base+"/reranks","fixture",json),FeedbackReusePolicy.defaults());
             var run=UUID.randomUUID();
-            var request=new Request(new DanmakuTypes.Query(1001,LocalDateTime.of(2026,11,1,0,0),LocalDateTime.of(2026,11,2,0,0)),
+            var request=new Request(new DanmakuTypes.Query(1001,WINDOW_START,WINDOW_START.plusDays(1)),
                     Set.of(Source.COMMENT),Grounding.FEEDBACK_ONLY,null,null,prep.reportRulesVersion(run));
             var control=new CallControl(Instant.now().plusSeconds(90),new CancellationToken());
             var job=prep.requestMaterials(run,owner,request,control.deadline());

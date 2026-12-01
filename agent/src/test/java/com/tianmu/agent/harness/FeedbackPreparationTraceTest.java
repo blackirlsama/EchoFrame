@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class FeedbackPreparationTraceTest {
+    private static final LocalDateTime WINDOW_START = LocalDate.now(DanmakuTypes.ZONE).minusDays(2).atStartOfDay();
     @TempDir Path files;
     @Test void rejectedSemanticAttemptIsFailedInTraceWhileItsJobRemainsRetryable(){
         try(var f=new HarnessLifecycleTest.Fixture()){
@@ -26,11 +27,11 @@ class FeedbackPreparationTraceTest {
             FeedbackSnapshotPort source=new FeedbackSnapshotPort(){
                 public void authorize(com.tianmu.agent.core.AgentTypes.AccessScope owner,long id){}
                 public Receipt export(Request r,com.tianmu.agent.core.AgentTypes.AccessScope owner,CallControl c,java.util.function.Consumer<List<Unit>> sink){
-                    sink.accept(List.of(new Unit("C:1",Source.COMMENT,"1","反馈","",false,null,"viewer",Instant.parse("2026-11-01T01:00:00Z"))));return new Receipt(Instant.now(),new Counts(1,0,0,0,1));
+                    sink.accept(List.of(new Unit("C:1",Source.COMMENT,"1","反馈","",false,null,"viewer",WINDOW_START.plusHours(9).atZone(DanmakuTypes.ZONE).toInstant())));return new Receipt(Instant.now(),new Counts(1,0,0,0,1));
                 }
             };
             var objects=new FeedbackObjects(new FileObjectStore(files),new ObjectMapper().findAndRegisterModules());var service=new FeedbackAnalysisService(jobs,objects,source,models,FeedbackPolicy.defaults());
-            var request=new Request(new DanmakuTypes.Query(1001,LocalDateTime.of(2026,11,1,0,0),LocalDateTime.of(2026,11,2,0,0)),Set.of(Source.COMMENT),Grounding.FEEDBACK_ONLY,null,null,"feedback-v1");
+            var request=new Request(new DanmakuTypes.Query(1001,WINDOW_START,WINDOW_START.plusDays(1)),Set.of(Source.COMMENT),Grounding.FEEDBACK_ONLY,null,null,"feedback-v1");
             var job=service.submit(run.id,run.owner,request,null);service.advance(job.id());assertEquals(Phase.ANALYZING,jobs.get(job.id()).phase());
             assertThrows(AgentException.class,()->f.harness.execute(run,()->f.harness.stage(run,"feedback.work",null,null,Map.of(),()->{
                 var failure=service.advance(job.id(),run.cancellation(),()->{});if(failure.isPresent())throw failure.get();return true;
@@ -52,7 +53,7 @@ class FeedbackPreparationTraceTest {
             var objects=new FeedbackObjects(new FileObjectStore(files),new ObjectMapper().findAndRegisterModules());
             var service=new FeedbackAnalysisService(jobs,objects,source,models,FeedbackPolicy.defaults());
             var prep=new FeedbackPreparationService(service,ledger,objects,FeedbackPolicy.defaults(),new FeedbackClusters(null,null));
-            var request=new Request(new DanmakuTypes.Query(1001,LocalDateTime.of(2026,11,1,0,0),LocalDateTime.of(2026,11,2,0,0)),Set.of(Source.COMMENT),Grounding.FEEDBACK_ONLY,null,null,FeedbackPreparationService.VERSION);
+            var request=new Request(new DanmakuTypes.Query(1001,WINDOW_START,WINDOW_START.plusDays(1)),Set.of(Source.COMMENT),Grounding.FEEDBACK_ONLY,null,null,FeedbackPreparationService.VERSION);
             var job=prep.request(run.id,run.owner,request,null,Instant.now().plusSeconds(30),Source.COMMENT);
             assertThrows(AgentException.class,()->f.harness.execute(run,()->f.harness.stage(run,"feedback.prepare",null,null,Map.of("analysis.phase","SNAPSHOT"),()->{
                 prep.advance(job.id(),FeedbackPreparationStore.Step.SNAPSHOT,run.cancellation());return true;

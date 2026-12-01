@@ -16,11 +16,12 @@ import java.util.concurrent.atomic.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class FeedbackPreparationRecoveryTest {
+    private static final LocalDateTime WINDOW_START = LocalDate.now(DanmakuTypes.ZONE).minusDays(2).atStartOfDay();
     @TempDir Path directory;
     final MemoryFeedbackJobStore jobs=new MemoryFeedbackJobStore();
     final MemoryFeedbackPreparationStore work=new MemoryFeedbackPreparationStore();
     final AccessScope owner=new AccessScope("t","u",Set.of(1001L));
-    final Request request=new Request(new DanmakuTypes.Query(1001,LocalDateTime.of(2026,11,1,0,0),LocalDateTime.of(2026,11,2,0,0)),Set.of(Source.COMMENT,Source.DANMAKU),Grounding.VIDEO_GROUNDED,0L,10000L,FeedbackPreparationService.VERSION);
+    final Request request=new Request(new DanmakuTypes.Query(1001,WINDOW_START,WINDOW_START.plusDays(1)),Set.of(Source.COMMENT,Source.DANMAKU),Grounding.VIDEO_GROUNDED,0L,10000L,FeedbackPreparationService.VERSION);
     final VideoContent.Facts video=new VideoContent.Facts("video-content-v1",1001,"v1",0,10000,"采样观察",List.of(new VideoContent.Moment(1000,"画面有商品")),"","SAMPLED_FRAMES",List.of(1000L),"fixture",Instant.now());
     final AtomicInteger readFailures=new AtomicInteger();final AtomicReference<String> readCode=new AtomicReference<>("OBJECT_STORE_UNAVAILABLE");
     final AtomicInteger exports=new AtomicInteger();final AtomicBoolean authorized=new AtomicBoolean(true);final List<Input> inputs=Collections.synchronizedList(new ArrayList<>());
@@ -28,7 +29,7 @@ class FeedbackPreparationRecoveryTest {
         public void authorize(AccessScope caller,long id){if(!authorized.get())throw new AgentException("AUTH_CONTEXT_EXPIRED","fixture");}
         public Receipt export(Request r,AccessScope caller,CallControl control,java.util.function.Consumer<List<Unit>> sink){
             exports.incrementAndGet();var rows=new ArrayList<Unit>();
-            for(var s:r.sources())for(int i=1;i<=2;i++)rows.add(new Unit((s==Source.COMMENT?"C:":"D:")+i,s,""+i,"短句"+i,"",false,s==Source.DANMAKU?1000L:null,"viewer"+i,Instant.parse("2026-11-01T01:00:00Z")));
+            for(var s:r.sources())for(int i=1;i<=2;i++)rows.add(new Unit((s==Source.COMMENT?"C:":"D:")+i,s,""+i,"短句"+i,"",false,s==Source.DANMAKU?1000L:null,"viewer"+i,WINDOW_START.plusHours(9).atZone(DanmakuTypes.ZONE).toInstant()));
             sink.accept(rows);return new Receipt(Instant.now(),new Counts(2,2,0,0,2));
         }
     };

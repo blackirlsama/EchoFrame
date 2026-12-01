@@ -99,7 +99,11 @@ class CompatibleProviderFixesTest {
         assertEquals("user", compatMessages.get(1).path("role").asText());
         assertEquals("assistant", compatMessages.get(2).path("role").asText());
 
-        client.completeHarness("deepseek-v4-pro", trailingSystemConversation(), nativeTools(), 256, control());
+        var deepSeekProperties = new DeepSeekProperties(properties.baseUrl(), properties.apiKey(),
+                "deepseek-v4-pro", "deepseek-v4-pro", properties.connectTimeout(), 384, 1536,
+                "deepseek-v4-pro", true, "high", "low", 16384, "deepseek");
+        var deepSeekClient = new DeepSeekClient(deepSeekProperties, mapper);
+        deepSeekClient.completeHarness("deepseek-v4-pro", trailingSystemConversation(), nativeTools(), 256, control());
         var deepSeekMessages = requests.get(1).path("messages");
         assertEquals(5, deepSeekMessages.size());
         assertEquals(List.of("system", "user", "assistant", "system", "system"),
