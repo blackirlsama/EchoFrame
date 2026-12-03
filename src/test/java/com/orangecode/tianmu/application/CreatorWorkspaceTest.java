@@ -35,7 +35,7 @@ class CreatorWorkspaceTest {
         db.execute(tombstones.substring(0,tombstones.indexOf(") ENGINE")).replace(" CHARACTER SET ascii COLLATE ascii_bin","")+")");
         redis=mock(StringRedisTemplate.class);
         var manager=new DataSourceTransactionManager(source);
-        var creatorProxy=new ProxyFactory(new CreatorWorkspace(db,redis)); creatorProxy.setProxyTargetClass(true);
+        var creatorProxy=new ProxyFactory(new CreatorWorkspace(db,redis,new CommentWatchInbox(db,false))); creatorProxy.setProxyTargetClass(true);
         creatorProxy.addAdvice(new TransactionInterceptor(manager,new AnnotationTransactionAttributeSource()));
         creator=(CreatorWorkspace)creatorProxy.getProxy();
         var historyProxy=new ProxyFactory(new WatchHistory(db)); historyProxy.setProxyTargetClass(true);

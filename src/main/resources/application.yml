@@ -80,3 +80,10 @@ agent:
     active-user-states: ${BUSINESS_ACTIVE_USER_STATES:}
     datetime-storage-zone: ${BUSINESS_DATETIME_ZONE:Asia/Shanghai}
     query-timeout-seconds: 2
+tianmu:
+  comment-watch:
+    enabled: ${TIANMU_COMMENT_WATCH_ENABLED:false}
+    model:
+      api-key: ${TIANMU_COMMENT_WATCH_MODEL_API_KEY:}
+      base-url: ${TIANMU_COMMENT_WATCH_MODEL_BASE_URL:https://api.deepseek.com}
+      name: ${TIANMU_COMMENT_WATCH_MODEL_NAME:deepseek-flash}
