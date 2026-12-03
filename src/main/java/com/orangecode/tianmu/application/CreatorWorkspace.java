@@ -14,7 +14,10 @@ import java.util.*;
 public class CreatorWorkspace {
     private final JdbcTemplate db;
     private final StringRedisTemplate redis;
-    public CreatorWorkspace(JdbcTemplate db, StringRedisTemplate redis) { this.db=db; this.redis=redis; }
+    private final CommentWatchInbox watchInbox;
+    public CreatorWorkspace(JdbcTemplate db, StringRedisTemplate redis, CommentWatchInbox watchInbox) {
+        this.db=db; this.redis=redis; this.watchInbox=watchInbox;
+    }
     public record Page<T>(List<T> items, boolean hasMore) {}
     public record VideoItem(String videoId,String title,String description,int status,String coverUrl,String updatedAt) {}
     public record FeedbackItem(String itemId,String videoId,String title,String content,String nickname,String createdAt,Double positionSeconds) {}
@@ -42,6 +45,7 @@ public class CreatorWorkspace {
         if(!Objects.equals(old.get("title"),input.expectedTitle()) || !Objects.equals(Objects.toString(old.get("description"),""),input.expectedDescription()))
             throw new BusinessException(ErrorCode.OPERATION_ERROR,"稿件已更新，请刷新后编辑");
         db.update("UPDATE video SET title=?,description=?,status=CASE WHEN status=2 THEN 1 ELSE status END,update_time=GREATEST(CURRENT_TIMESTAMP(3),TIMESTAMPADD(MICROSECOND,1000,update_time)) WHERE video_id=?",input.title().trim(),input.description(),video);
+        if (((Number) old.get("status")).intValue() == 2) watchInbox.stop(video);
         invalidate(video);
     }
     @Transactional
@@ -51,12 +55,14 @@ public class CreatorWorkspace {
         if(current!=expected || !(current==2 && target==0 || current==0 && target==1))
             throw new BusinessException(ErrorCode.OPERATION_ERROR,"稿件状态已变化，请刷新后重试");
         db.update("UPDATE video SET status=?,update_time=GREATEST(CURRENT_TIMESTAMP(3),TIMESTAMPADD(MICROSECOND,1000,update_time)) WHERE video_id=?",target,video);
+        if (current == 2) watchInbox.stop(video);
         invalidate(video);
     }
     @Transactional
     public void deleteVideo(long actor,long video) {
         owned(actor,video);
         db.update("UPDATE video SET is_delete=1,update_time=GREATEST(CURRENT_TIMESTAMP(3),TIMESTAMPADD(MICROSECOND,1000,update_time)) WHERE video_id=?",video);
+        watchInbox.stop(video);
         if(db.update("UPDATE user_stats SET video_count=video_count-1 WHERE user_id=? AND video_count>0",actor)!=1)
             throw new BusinessException(ErrorCode.OPERATION_ERROR,"投稿统计异常，请联系管理员");
         invalidate(video);
@@ -98,6 +104,7 @@ public class CreatorWorkspace {
             if(source.equals("COMMENT")) pending.addAll(db.queryForList("SELECT comment_id FROM comment WHERE video_id=? AND parent_comment_id=? FOR UPDATE",Long.class,video,id));
         }
         for(long id:ids) {
+            if (source.equals("COMMENT")) watchInbox.commentDeleted(video, id);
             db.update("DELETE FROM feedback_reaction WHERE source=? AND item_id=?",source,id);
             db.update("DELETE FROM "+table+" WHERE "+key+"=? AND video_id=?",id,video);
         }

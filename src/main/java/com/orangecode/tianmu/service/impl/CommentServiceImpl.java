@@ -40,6 +40,7 @@ public class CommentServiceImpl extends ServiceImpl<CommentMapper, Comment> impl
     @Resource private com.orangecode.tianmu.application.CreatorWorkspace workspace;
     @Resource private com.orangecode.tianmu.application.CurrentUser currentUser;
     @Resource private com.orangecode.tianmu.application.VideoLookup videoLookup;
+    @Resource private com.orangecode.tianmu.application.CommentWatchInbox commentWatchInbox;
 
     @Resource
     private UserService userService;
@@ -55,7 +56,10 @@ public class CommentServiceImpl extends ServiceImpl<CommentMapper, Comment> impl
         createCommentRequest.setUserId(currentUser.requireMatchingUser(createCommentRequest.getUserId()));
         videoLookup.lockPublished(createCommentRequest.getVideoId());
         Snowflake snowflake = IdUtil.getSnowflake(SnowflakeConstant.WORKER_ID, SnowflakeConstant.DATA_CENTER_ID);
-        return createAuthorComment(createCommentRequest, snowflake.nextId());
+        long commentId = snowflake.nextId();
+        CommentResponse response = createAuthorComment(createCommentRequest, commentId);
+        commentWatchInbox.capture(createCommentRequest.getVideoId(), commentId, createCommentRequest.getUserId());
+        return response;
     }
 
     @Override

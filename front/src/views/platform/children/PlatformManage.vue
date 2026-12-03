@@ -1,4 +1,5 @@
 <script setup>
+/* global defineProps */
 import { ref, watch, onBeforeUnmount } from "vue";
 import {
   VideoCamera,
@@ -276,6 +277,11 @@ onBeforeUnmount(() => {
               >
             </div>
             <div class="manuscript-actions">
+              <router-link
+                v-if="item.status === 2"
+                class="watch-action"
+                :to="{ name: 'CommentWatch', params: { videoId: item.videoId } }"
+              >评论值守</router-link>
               <button class="edit-action" :disabled="busy" @click="edit(item)">
                 <EditPen />编辑</button
               ><button
@@ -589,6 +595,15 @@ onBeforeUnmount(() => {
 .creator-manage .edit-action {
   color: var(--manage-accent);
 }
+.creator-manage .watch-action {
+  color: var(--manage-accent);
+  font-size: 13px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.watch-action:hover {
+  text-decoration: underline;
+}
 .creator-manage .delete-action:hover,
 .creator-manage .feedback-delete:hover {
   color: #ae4f42;
@@ -873,6 +888,7 @@ onBeforeUnmount(() => {
   }
   .manuscript-actions {
     justify-content: flex-end;
+    flex-wrap: wrap;
     gap: 12px;
   }
   .status-label {
