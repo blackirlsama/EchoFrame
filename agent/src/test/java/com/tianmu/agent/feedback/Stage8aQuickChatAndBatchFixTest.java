@@ -51,6 +51,85 @@ class Stage8aQuickChatAndBatchFixTest {
     }
 
     @Test
+    void oversizedQuickChatGroupKeepsEveryOriginalThroughStorageAndTopicMerge() {
+        var store = new MemoryFeedbackJobStore();
+        var objects = newObjects();
+        var policy = FeedbackPolicy.defaults();
+        int count = 45_000;
+        var units = new ArrayList<Unit>(count);
+        for (int i = 0; i < count; i++) {
+            String id = Long.toString(1_000_000_000_000_000_000L + i);
+            units.add(new Unit("D:" + id, Source.DANMAKU, id, "咸蛋黄真香", "", false, 1000L,
+                    "viewer", fixedAt.minusSeconds(1), i == count - 1 ? 100L : 1L));
+        }
+        var ids = units.stream().map(Unit::id).toList();
+        assertTrue(objects.bytes(ids) > 1024 * 1024);
+        var source = new FeedbackSnapshotPort() {
+            public void authorize(AccessScope caller, long videoId) {}
+            public Receipt export(Request request, AccessScope caller, CallControl control,
+                                  java.util.function.Consumer<List<Unit>> sink) {
+                sink.accept(units);
+                return new Receipt(fixedAt, new Counts(0, count, 0, 0, 1));
+            }
+        };
+        var models = new FeedbackModels() {
+            public String modelName() { return "quick-fixture"; }
+            public String policyHash() { return "quick-fixture-h1"; }
+            public List<Proposal> analyze(Input input, CallControl control) {
+                return List.of(new Proposal("T1", "咸蛋黄讨论", "观众提到咸蛋黄。", "",
+                        input.groups().stream().map(Group::id).toList()));
+            }
+        };
+        var service = new FeedbackAnalysisService(store, objects, source, models, policy);
+        service.clock(Clock.fixed(fixedAt, DanmakuTypes.ZONE));
+        var query = new DanmakuTypes.Query(10010L, businessDate.atStartOfDay(),
+                fixedAt.atZone(DanmakuTypes.ZONE).toLocalDateTime());
+        var request = new Request(query, Set.of(Source.DANMAKU), Grounding.FEEDBACK_ONLY,
+                null, null, FeedbackCompression.QUICK_CHAT_VERSION);
+        var job = service.submit(UUID.randomUUID(), owner, request, null);
+        for (int i = 0; i < 120 && MemoryFeedbackJobStore.active(store.get(job.id()).phase()); i++) {
+            service.advance(job.id());
+        }
+        assertEquals(Phase.READY, store.get(job.id()).phase(), () -> store.get(job.id()).errorCode());
+
+        var seenGroups = new HashSet<String>();
+        var storedIds = new ArrayList<String>();
+        var batches = store.completedLevel(job.id(), 0);
+        assertTrue(batches.size() > 1);
+        long storedCount = 0;
+        for (var batch : batches) {
+            var input = objects.get(batch.input(), FeedbackModels.Input.class);
+            assertEquals(batch.input().bytes(), objects.bytes(input));
+            assertTrue(batch.input().bytes() <= policy.batchBytes());
+            assertTrue(batch.input().bytes() < 1024 * 1024);
+            for (var group : input.groups()) {
+                assertTrue(seenGroups.add(group.id()));
+                assertEquals(group.originalIds().size(), group.messages());
+                assertEquals(0L, group.playbackMs());
+                assertEquals(100L, group.likes());
+                storedIds.addAll(group.originalIds());
+                storedCount += group.messages();
+            }
+        }
+        assertEquals(ids, storedIds);
+        assertEquals(count, storedCount);
+
+        var asset = service.asset(job.id(), owner, request);
+        var topic = service.topics(asset).get(0);
+        assertEquals(count, topic.messages());
+        assertEquals(count, ((Number) service.read(asset, "summary", null, 0, 1).get("analyzed_records")).intValue());
+        var originals = service.read(asset, "originals", topic.id(), 0, 1);
+        assertEquals(count, ((Number) originals.get("total")).intValue());
+        assertEquals(ids.get(count - 1), ((Map<?, ?>) ((List<?>) originals.get("originals")).get(0)).get("id"));
+        assertEquals(ids.get(0), service.originalText(asset, topic.id(), ids.get(0), 0, 2048).get("original_id"));
+        var search = service.search(asset, "咸蛋黄", count - 1, 1);
+        assertEquals(count, search.get("matched_records"));
+        var lastHit = (Map<?, ?>) ((List<?>) search.get("matches")).get(0);
+        assertEquals(ids.get(count - 1), lastHit.get("id"));
+        assertTrue(topic.members().contains(lastHit.get("topic_id")));
+    }
+
+    @Test
     void mergeTopicOriginalsAggregateAllLeavesSortByLikesAndKeepRepresentativeBarrier() {
         var store = new MemoryFeedbackJobStore();
         var objects = newObjects();

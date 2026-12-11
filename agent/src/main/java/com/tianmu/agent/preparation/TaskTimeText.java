@@ -142,12 +142,15 @@ public final class TaskTimeText {
         return VAGUE_REPORT_TIME.matcher(text).replaceAll("").replaceAll("昨天|今天|前天|明天|后天|上周|上礼拜|上月|本月|全部|全量|全周期|不限(?:制)?(?:时间|日子|日期|天数)|为止", "");
     }
     public static boolean hasTime(String text) {
+        return hasFeedbackDate(text) || Pattern.compile("\\d{1,2}:\\d{2}|\\d{1,2}点").matcher(text).find()
+                || hasTimeSpanAllTime(text);
+    }
+    static boolean hasFeedbackDate(String text) {
         return ISO_DATE.matcher(text).find() || CHINESE_DATE.matcher(text).find() || CHINESE_MONTH_DAY_RANGE.matcher(text).find()
                 || CHINESE_MONTH_DAY.matcher(text).find() || SHORT_DATE.matcher(text).find()
                 || SHORT_CN_RANGE.matcher(text).find() || SHORT_DOT_RANGE.matcher(text).find() || SHORT_SLASH.matcher(text).find()
                 || RECENT_DAYS.matcher(text).find() || THIS_WEEK.matcher(text).find()
-                || Pattern.compile("昨天|\\d{1,2}:\\d{2}|\\d{1,2}点").matcher(text).find()
-                || hasTimeSpanAllTime(text);
+                || text.contains("昨天");
     }
     static int firstTimePosition(String text) {
         int first=text.length();

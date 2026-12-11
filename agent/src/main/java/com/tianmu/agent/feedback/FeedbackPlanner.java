@@ -17,6 +17,7 @@ public final class FeedbackPlanner {
     private final FeedbackPolicy policy;
     public FeedbackPlanner(FeedbackObjects objects,FeedbackPolicy policy){this.objects=objects;this.policy=policy;}
     static final int QUICK_CHAT_MAX_GROUPS = 320;
+    private static final int QUICK_CHAT_GROUP_ID_LIMIT = 1_000;
     public static AgentException topicLimitExceeded(List<Proposal> previousTopics, int maxTopics) {
         return new FeedbackCorrectionException(
                 new Correction(previousTopics == null ? List.of() : previousTopics, List.of(), List.of(), List.of(), "TOPIC_LIMIT_EXCEEDED"),
@@ -34,9 +35,9 @@ public final class FeedbackPlanner {
         private long bytes,comments,danmaku,authorComments,authorDanmaku;private int chunkBytes,batchBytes,sequence,batchRecords;
         Collector(UUID job,Request request){this.job=job;this.request=request;this.quickChat=FeedbackCompression.quickChatVersion(request.rulesVersion());try{digest=MessageDigest.getInstance("SHA-256");}catch(Exception e){throw new IllegalStateException(e);}}
         private final class QuickGroup {
-            final Key key; final int visibleBytes; final List<String> originalIds=new ArrayList<>();
+            final Key key; final List<String> originalIds=new ArrayList<>();
             long messages,authorMessages; Long likes; Instant firstCreated,lastCreated; final int ordinal;
-            QuickGroup(Key key,int visibleBytes,int ordinal){this.key=key;this.visibleBytes=visibleBytes;this.ordinal=ordinal;}
+            QuickGroup(Key key,int ordinal){this.key=key;this.ordinal=ordinal;}
             void add(Unit row){
                 originalIds.add(row.id());messages++;
                 if(row.author())authorMessages++;
@@ -46,9 +47,9 @@ public final class FeedbackPlanner {
                     if(lastCreated==null || row.createdAt().isAfter(lastCreated))lastCreated=row.createdAt();
                 }
             }
-            Group group(String id){
+            Group group(String id, int from, int to){
                 return new Group(id,key.source(),key.text(),key.context(),key.author(),key.at(),
-                        messages,originalIds,candidates.get(originalIds.get(0)),likes);
+                        to-from,originalIds.subList(from,to),candidates.get(originalIds.get(0)),likes);
             }
             long likesOrMin(){return likes==null?-1:likes;}
             long playbackOrMax(){return key.at()==null?Long.MAX_VALUE:key.at();}
@@ -73,7 +74,7 @@ public final class FeedbackPlanner {
                 if(visible>policy.batchBytes())throw new AgentException("FEEDBACK_UNIT_TOO_LARGE","A feedback item and its reply context exceed the bounded batch size");
                 if(quickChat){
                     var group=quickGroups.get(key);
-                    if(group==null)quickGroups.put(key,group=new QuickGroup(key,visible,quickGroups.size()));
+                    if(group==null)quickGroups.put(key,group=new QuickGroup(key,quickGroups.size()));
                     group.add(row);
                     continue;
                 }
@@ -85,15 +86,54 @@ public final class FeedbackPlanner {
         private void flushQuickGroups(){
             var groups=new ArrayList<QuickGroup>(quickGroups.values());
             if(groups.size()>QUICK_CHAT_MAX_GROUPS)groups=new ArrayList<>(selectQuickGroups(groups));
-            var packed=new ArrayList<Group>();int bytes=0;
-            for(var source:groups){
-                if(!packed.isEmpty() && (packed.size()>=policy.batchGroups() || bytes+source.visibleBytes>policy.batchBytes())){
-                    inputs.add(objects.put(job,new Input(WorkKind.CLASSIFY,List.copyOf(packed),List.of(),null)));
-                    packed.clear();bytes=0;
+            var packed = new ArrayList<Group>();
+            for (var source : groups) {
+                int from = 0;
+                while (from < source.originalIds.size()) {
+                    String id = "G" + (sequence + 1);
+                    int to = Math.min(from + QUICK_CHAT_GROUP_ID_LIMIT, source.originalIds.size());
+                    var group = source.group(id, from, to);
+                    if (packed.size() == policy.batchGroups() || !fitsQuickBatch(packed, group)) {
+                        storeQuickBatch(packed);
+                        if (!fitsQuickBatch(packed, group)) {
+                            to = largestQuickSlice(source, id, from, to);
+                            group = source.group(id, from, to);
+                        }
+                    }
+                    packed.add(group);
+                    sequence++;
+                    from = to;
                 }
-                packed.add(source.group("G"+(++sequence)));bytes+=source.visibleBytes;
             }
-            if(!packed.isEmpty())inputs.add(objects.put(job,new Input(WorkKind.CLASSIFY,List.copyOf(packed),List.of(),null)));
+            storeQuickBatch(packed);
+        }
+
+        private boolean fitsQuickBatch(List<Group> packed, Group group) {
+            var trial = new ArrayList<>(packed);
+            trial.add(group);
+            return objects.bytes(quickBatch(trial)) <= policy.batchBytes();
+        }
+
+        private int largestQuickSlice(QuickGroup source, String id, int from, int tooLarge) {
+            int fits = from;
+            while (tooLarge - fits > 1) {
+                int middle = fits + (tooLarge - fits) / 2;
+                if (fitsQuickBatch(List.of(), source.group(id, from, middle))) fits = middle;
+                else tooLarge = middle;
+            }
+            if (fits == from)
+                throw new AgentException("FULL_ANALYSIS_TOO_LARGE", "Single quick feedback member exceeds the batch byte limit");
+            return fits;
+        }
+
+        private void storeQuickBatch(List<Group> packed) {
+            if (packed.isEmpty()) return;
+            inputs.add(objects.put(job, quickBatch(packed)));
+            packed.clear();
+        }
+
+        private Input quickBatch(List<Group> groups) {
+            return new Input(WorkKind.CLASSIFY, groups, List.of(), null);
         }
         /**
          * Deterministic priority sample for very large quick-chat sets: author replies (capped),

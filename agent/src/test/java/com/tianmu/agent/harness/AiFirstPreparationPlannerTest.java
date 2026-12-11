@@ -151,7 +151,8 @@ class AiFirstPreparationPlannerTest {
 
     @Test void refreshesVideoOnlyWhenThePlannerExplicitlyRequestsFreshVisualEvidence() {
         var sources = Set.of(Source.COMMENT, Source.DANMAKU, Source.VIDEO);
-        var reuse = plan("audience-report", List.of(), sources, DeliveryMode.REPORT, "", ALL, null, true, true);
+        var lastWeek = new PlanTimeRange(TimeMode.EXPLICIT, "2026-11-03T00:00:00", "2026-11-10T00:00:00");
+        var reuse = plan("audience-report", List.of(), sources, DeliveryMode.REPORT, "", lastWeek, null, true, true);
         var redraw = prepare("换成最近一周，重做这份报告", null, prior(), reuse);
         assertTrue(redraw.spec().reading().forceReanalysis());
         assertFalse(redraw.spec().reading().forceVideoRefresh());
@@ -238,6 +239,67 @@ class AiFirstPreparationPlannerTest {
                 plan("audience-report", List.of(), Set.of(Source.COMMENT), DeliveryMode.REPORT, "",
                         ONE_DAY, null, false, false));
         assertEquals(Route.CLARIFY, outcome.result.route());
+    }
+
+    @Test void omittedOrConflictingPlannerDatesRequireClarificationBeforeExecuting() {
+        var wrongDay = new PlanTimeRange(TimeMode.EXPLICIT, "2026-11-08T00:00:00", "2026-11-09T00:00:00");
+        for (var candidate : Arrays.asList(null, ALL, wrongDay)) {
+            var outcome = prepare("视频21只统计昨天的评论", null, MemoryTypes.View.empty(),
+                    plan("comment-analysis", List.of(), Set.of(Source.COMMENT), DeliveryMode.QUICK_CHAT, "",
+                            candidate, null, false, false));
+            assertEquals(Route.CLARIFY, outcome.result.route(), () -> "Unexpected route for " + candidate);
+            assertEquals("INVALID_TIME_RANGE", outcome.result.request().resolution().clarificationReason());
+            assertNull(outcome.spec());
+        }
+        var valid = prepare("视频21只统计昨天的评论", null, MemoryTypes.View.empty(),
+                plan("comment-analysis", List.of(), Set.of(Source.COMMENT), DeliveryMode.QUICK_CHAT, "",
+                        ONE_DAY, null, false, false));
+        assertEquals(Route.HARNESS, valid.result.route());
+        assertEquals("2026-11-09T00:00", valid.spec().conditions().get("start"));
+    }
+
+    @Test void checksBothClockBoundsAndIgnoresDatesInsideQuotedFeedback() {
+        var correct = new PlanTimeRange(TimeMode.EXPLICIT, "2026-11-09T16:00:00", "2026-11-09T18:00:00");
+        String query = "视频21从2026-11-09 16:00到2026-11-09 18:00的评论";
+        assertEquals(Route.HARNESS, prepare(query, null, MemoryTypes.View.empty(),
+                plan("comment-analysis", List.of(), Set.of(Source.COMMENT), DeliveryMode.QUICK_CHAT, "",
+                        correct, null, false, false)).result.route());
+        assertEquals(Route.CLARIFY, prepare(query, null, MemoryTypes.View.empty(),
+                plan("comment-analysis", List.of(), Set.of(Source.COMMENT), DeliveryMode.QUICK_CHAT, "",
+                        ONE_DAY, null, false, false)).result.route());
+        var undated = prepare("视频21的评论里有没有说“昨天停电”的", null, MemoryTypes.View.empty(),
+                plan("comment-analysis", List.of(), Set.of(Source.COMMENT), DeliveryMode.QUICK_CHAT, "",
+                        null, null, false, false));
+        assertEquals(DanmakuTypes.ALL_TIME_START.toString(), undated.spec().conditions().get("start"));
+    }
+
+    @Test void optionalRecentVideoOutageLetsOrdinaryChatContinueAndVideoWorkAskForAnId() {
+        VideoSearchPort unavailable = (request, owner, control) -> {
+            assertEquals("", request.query());
+            throw new AgentException("BUSINESS_UNAVAILABLE", "Search unavailable");
+        };
+        var chat = run("怎么解释机会成本", null, MemoryTypes.View.empty(),
+                plan("knowledge", List.of(), Set.of(), DeliveryMode.QUICK_CHAT, "", null, null, false, false),
+                new AtomicReference<>(), new AtomicReference<>(), aiPolicy(), unavailable);
+        assertEquals(Route.HARNESS, chat.result.route());
+        assertEquals(Intent.KNOWLEDGE, chat.result.request().intent());
+        assertEquals("unclassified", chat.spec().type());
+        assertTrue(chat.candidates.isEmpty());
+
+        var report = run("做一份反馈报告", null, MemoryTypes.View.empty(), report(List.of()),
+                new AtomicReference<>(), new AtomicReference<>(), aiPolicy(), unavailable);
+        assertEquals(Route.CLARIFY, report.result.route());
+        assertEquals("MISSING_VIDEO", report.result.request().resolution().clarificationReason());
+        assertNull(report.spec());
+    }
+
+    @Test void aMarkedPlaybackClockDoesNotChangeAnExplicitFeedbackDate() {
+        var request = prepare("视频21分析昨天的评论，也看画面播放区间00:10到00:25", null,
+                MemoryTypes.View.empty(), plan("audience-report", List.of(), Set.of(Source.COMMENT, Source.VIDEO),
+                        DeliveryMode.REPORT, "", ONE_DAY, null, false, false));
+        assertEquals(Route.HARNESS, request.result.route());
+        assertEquals("2026-11-09T00:00", request.spec().conditions().get("start"));
+        assertEquals(10_000L, request.spec().reading().videoStartMs());
     }
 
     @ParameterizedTest
@@ -331,6 +393,14 @@ class AiFirstPreparationPlannerTest {
     private Outcome run(String query, RequestContext page, MemoryTypes.View memory, PreparationPlan proposal,
                         AtomicReference<Input> input, AtomicReference<List<VideoSearchPort.Candidate>> candidates,
                         PreparationPolicy policy) {
+        return run(query, page, memory, proposal, input, candidates, policy,
+                (request, owner, control) -> new VideoSearchPort.Page(
+                        VIDEOS.stream().filter(item -> item.title().contains(request.query())).toList(), VIDEOS.size(), false));
+    }
+
+    private Outcome run(String query, RequestContext page, MemoryTypes.View memory, PreparationPlan proposal,
+                        AtomicReference<Input> input, AtomicReference<List<VideoSearchPort.Candidate>> candidates,
+                        PreparationPolicy policy, VideoSearchPort search) {
         try (var fixture = new HarnessLifecycleTest.Fixture();
              var service = new PreparationService((value, control) -> Optional.empty(), new PreparationFlowTest.Model() {
                  @Override public PreparationPlan plan(Input received, List<VideoSearchPort.Candidate> options,
@@ -345,8 +415,6 @@ class AiFirstPreparationPlannerTest {
             var pages = (VideoPagePort) (id, owner) -> VIDEOS.stream().filter(item -> item.videoId().equals(Long.toString(id)))
                     .map(item -> new VideoPagePort.Page(item.videoId(), item.title(), item.durationMs()))
                     .findFirst().orElse(new VideoPagePort.Page(Long.toString(id), "公开视频", 500_000L));
-            var search = (VideoSearchPort) (request, owner, control) -> new VideoSearchPort.Page(
-                    VIDEOS.stream().filter(item -> item.title().contains(request.query())).toList(), VIDEOS.size(), false);
             ReflectionTestUtils.setField(service, "contextResolver", new PreparationContextResolver(pages, search));
             service.businessClock(Clock.fixed(NOW, DanmakuTypes.ZONE));
             var run = new RunState(OWNER, query);

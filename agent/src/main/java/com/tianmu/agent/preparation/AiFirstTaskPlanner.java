@@ -8,6 +8,7 @@ import com.tianmu.agent.core.PreparationTypes.*;
 import com.tianmu.agent.core.TaskTypes.Specification;
 import com.tianmu.agent.query.VideoSearchPort;
 import java.time.*;
+import java.time.temporal.TemporalAdjusters;
 import java.util.*;
 import java.util.function.LongFunction;
 import java.util.regex.Pattern;
@@ -26,6 +27,18 @@ final class AiFirstTaskPlanner {
             "(?<![\\d年])([1-9][0-9]?)月([1-9][0-9]?)(?:日|号)?\\s*(?:到|至|～|~|—|-)\\s*"
             + "([1-9][0-9]?)月([1-9][0-9]?)(?:日|号)?(?![0-9])");
     private static final Pattern SPECIFIED_YEAR = Pattern.compile("(?:去年|前年|上年|明年|后年|\\d{4}\\s*(?:年|[-./]))");
+    private static final Pattern QUOTED_TEXT = Pattern.compile("“[^”]*”|「[^」]*」|『[^』]*』|《[^》]*》|\"[^\"\\r\\n]*\"");
+    private static final Pattern DAY_WORD = Pattern.compile("昨天|昨日|前天|明天|后天|(?:上周|上礼拜)[一二三四五六日天]");
+    private static final Pattern OTHER_CALENDAR_DATES = Pattern.compile("今天|今日|上周|上礼拜|上月|上个月|本月|这个月");
+    private static final Pattern NUMERIC_DATE = Pattern.compile("(?<!\\d)(\\d{4})[-/.](\\d{1,2})[-/.](\\d{1,2})(?!\\d)");
+    private static final Pattern PUBLICATION_DATE = Pattern.compile(
+            "(?:昨天|上周|" + DATE + ")\\s*(?=(?:发布的|投稿的|上传的|发的))");
+    private static final Pattern THROUGH_NOW = Pattern.compile(
+            "(\\d{4}-\\d{2}-\\d{2})(?:[ T](\\d{2}:\\d{2}(?::\\d{2})?))?\\s*(?:(?:到|至)\\s*(?:现在|目前|如今|今)|至今|以来)");
+    private static final Pattern CLOCK_TIME = Pattern.compile("\\d{1,2}:\\d{2}|\\d{1,2}点");
+    private static final Pattern MARKED_PLAYBACK_CLOCK = Pattern.compile(
+            "(?:播放(?:区间|范围|位置)?|片段|画面)\\s*(?:从|在)?\\s*"
+                    + "\\d{1,3}:\\d{2}\\s*(?:到|至|~|～|—|-)\\s*\\d{1,3}:\\d{2}(?![\\d:])");
     private static final Pattern SOURCE_CHANGE = Pattern.compile(
             "评论|弹幕|(?:只|仅|单)(?:看|读|分析|读取|要)|不(?:看|读|用|要|需要)|别看|排除|换成");
     private final TaskMeaning meaning;
@@ -145,12 +158,12 @@ final class AiFirstTaskPlanner {
         }
         DanmakuTypes.Query dates;
         try {
-            dates = feedbackRange(input, plan.timeRange(), id);
+            dates = feedbackRange(input, plan.timeRange(), id, playback != null);
         } catch (AgentException invalid) {
             if (!"DATE_OUT_OF_RANGE".equals(invalid.code())) throw invalid;
             return clarify(recognition, TaskTimeText.REPORT_TIME_GUIDANCE, "INVALID_TIME_RANGE");
         } catch (IllegalArgumentException | DateTimeException invalid) {
-            return clarify(recognition, "请确认反馈的开始和结束日期，结束时间需要晚于开始时间。", "INVALID_TIME_RANGE");
+            return clarify(recognition, "请确认你要统计反馈的开始和结束时间，例如昨天或过去 7 天。", "INVALID_TIME_RANGE");
         }
         if ("video-metrics".equals(primary) && reading.sources().equals(Set.of(Source.DANMAKU))
                 && !report && dates.start().equals(dates.start().toLocalDate().atStartOfDay())
@@ -213,11 +226,18 @@ final class AiFirstTaskPlanner {
         return inherited;
     }
 
-    private static DanmakuTypes.Query feedbackRange(Input input, PlanTimeRange candidate, long id) {
-        if (ONE_SIDED.matcher(input.query()).find() && !END.matcher(input.query()).find())
+    private static DanmakuTypes.Query feedbackRange(Input input, PlanTimeRange candidate, long id, boolean hasPlayback) {
+        String text = QUOTED_TEXT.matcher(input.query()).replaceAll(" ");
+        text = PUBLICATION_DATE.matcher(text).replaceAll(" ");
+        if (hasPlayback) text = MARKED_PLAYBACK_CLOCK.matcher(text).replaceAll(" ");
+        text = TaskTimeText.stripNegatedTimeClauses(AnalysisSourceSelection.stripMixedSecondaryClauses(text));
+        if (ONE_SIDED.matcher(text).find() && !END.matcher(text).find())
             throw new IllegalArgumentException("Missing end of feedback interval");
         var now = input.requestedAt().atZone(DanmakuTypes.ZONE).toLocalDateTime().withNano(0);
+        var requested = requestedFeedbackRange(text, input.businessDate(), now, id, hasPlayback);
         boolean explicit = candidate != null && candidate.mode() == TimeMode.EXPLICIT;
+        if (requested != null && !explicit)
+            throw new IllegalArgumentException("Planner omitted the requested feedback interval");
         var start = explicit ? LocalDateTime.parse(candidate.start()) : DanmakuTypes.ALL_TIME_START;
         var end = explicit ? LocalDateTime.parse(candidate.end()) : now;
         if (explicit && start.equals(DanmakuTypes.ALL_TIME_START))
@@ -225,25 +245,76 @@ final class AiFirstTaskPlanner {
         var query = new DanmakuTypes.Query(id, start, end);
         try {
             query.checkTime(input.requestedAt());
-            return query;
         } catch (AgentException invalid) {
             if (!explicit || !"DATE_OUT_OF_RANGE".equals(invalid.code())) throw invalid;
-            var anchored = reanchorYearlessDates(input, query);
+            var anchored = reanchorYearlessDates(text, input.businessDate(), query);
             if (anchored == null) throw invalid;
             anchored.checkTime(input.requestedAt());
-            return anchored;
+            query = anchored;
         }
+        if (requested != null && !requested.equals(query))
+            throw new IllegalArgumentException("Planner feedback interval conflicts with the requested interval");
+        return query;
     }
 
-    private static DanmakuTypes.Query reanchorYearlessDates(Input input, DanmakuTypes.Query proposed) {
-        String query = AnalysisSourceSelection.stripMixedSecondaryClauses(input.query());
+    private static DanmakuTypes.Query requestedFeedbackRange(String text, LocalDate date, LocalDateTime now,
+                                                             long id, boolean hasPlayback) {
+        // The calendar parser must see only the host-confirmed target, never an ID embedded in the text.
+        String query = DanmakuTarget.matcher(text).replaceAll(" ");
+        query = NUMERIC_DATE.matcher(query).replaceAll(match -> LocalDate.of(Integer.parseInt(match.group(1)),
+                Integer.parseInt(match.group(2)), Integer.parseInt(match.group(3))).toString());
+        query = DAY_WORD.matcher(query).replaceAll(match -> switch (match.group()) {
+            case "昨天", "昨日" -> date.minusDays(1).toString();
+            case "前天" -> date.minusDays(2).toString();
+            case "明天" -> date.plusDays(1).toString();
+            case "后天" -> date.plusDays(2).toString();
+            default -> {
+                char weekday = match.group().charAt(match.group().length() - 1);
+                int dayIndex = "一二三四五六日天".indexOf(weekday);
+                yield date.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+                        .minusWeeks(1).plusDays(Math.min(dayIndex, 6)).toString();
+            }
+        });
+        var calendar = OTHER_CALENDAR_DATES.matcher(query).results().toList();
+        if (calendar.size() == 1 && !TaskTimeText.hasFeedbackDate(query) && !CLOCK_TIME.matcher(query).find()
+                && !TaskTimeText.hasAllTime(query)) {
+            return switch (calendar.get(0).group()) {
+                case "今天", "今日" -> new DanmakuTypes.Query(id, date.atStartOfDay(), now);
+                case "上周", "上礼拜" -> {
+                    var monday = date.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)).atStartOfDay();
+                    yield new DanmakuTypes.Query(id, monday.minusWeeks(1), monday);
+                }
+                case "本月", "这个月" -> new DanmakuTypes.Query(id, date.withDayOfMonth(1).atStartOfDay(), now);
+                default -> {
+                    var first = date.withDayOfMonth(1).atStartOfDay();
+                    yield new DanmakuTypes.Query(id, first.minusMonths(1), first);
+                }
+            };
+        }
+        var throughNow = THROUGH_NOW.matcher(query).results().toList();
+        if (throughNow.size() == 1 && !TaskTimeText.hasFeedbackDate(THROUGH_NOW.matcher(query).replaceAll(" "))
+                && calendar.isEmpty() && !TaskTimeText.hasAllTime(query)) {
+            var interval = throughNow.get(0);
+            var start = LocalDate.parse(interval.group(1)).atTime(
+                    interval.group(2) == null ? LocalTime.MIDNIGHT : LocalTime.parse(interval.group(2)));
+            return new DanmakuTypes.Query(id, start, now);
+        }
+        if (!calendar.isEmpty() || TaskTimeText.hasFeedbackDate(query)
+                || !hasPlayback && CLOCK_TIME.matcher(query).find()) {
+            var parsed = DanmakuReportTask.parse("视频" + id + " " + query, date, now.atZone(DanmakuTypes.ZONE));
+            if (!parsed.allTime()) return parsed;
+            throw new IllegalArgumentException("Could not resolve the requested feedback interval");
+        }
+        return null;
+    }
+
+    private static DanmakuTypes.Query reanchorYearlessDates(String query, LocalDate date, DanmakuTypes.Query proposed) {
         if (SPECIFIED_YEAR.matcher(query).find()
                 || !proposed.start().toLocalTime().equals(LocalTime.MIDNIGHT)
                 || !proposed.end().toLocalTime().equals(LocalTime.MIDNIGHT)) return null;
         var ranges = MONTH_DAY_SPAN.matcher(query).results().limit(2).toList();
         if (ranges.size() != 1) return null;
         var dates = ranges.get(0);
-        var date = input.businessDate();
         var last = LocalDate.of(date.getYear(), Integer.parseInt(dates.group(3)), Integer.parseInt(dates.group(4)));
         if (last.isAfter(date)) last = last.minusYears(1);
         var first = LocalDate.of(last.getYear(), Integer.parseInt(dates.group(1)), Integer.parseInt(dates.group(2)));

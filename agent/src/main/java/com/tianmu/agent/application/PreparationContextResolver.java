@@ -78,9 +78,16 @@ public final class PreparationContextResolver {
             if (!result.items().isEmpty() || result.hasMore())
                 return new PlannerContext(memory, duration, false, result, true);
         }
-        var recent = stages.call("agent.prepare.recent_videos", () -> ownedSearch(input,
-                new VideoSearchPort.Search("", null, null, 0, 20), controls.get()));
-        return new PlannerContext(memory, duration, false, recent, false);
+        try {
+            var recent = stages.call("agent.prepare.recent_videos", () -> ownedSearch(input,
+                    new VideoSearchPort.Search("", null, null, 0, 20), controls.get()));
+            return new PlannerContext(memory, duration, false, recent, false);
+        } catch (AgentException unavailable) {
+            if (!Set.of("BUSINESS_UNAVAILABLE", "BUSINESS_TIMEOUT").contains(unavailable.code())) throw unavailable;
+            controls.get().checkpoint();
+            // Suggestions are optional. The planner can still handle chat or ask for a video ID.
+            return new PlannerContext(memory, duration, false, empty, false);
+        }
     }
 
     private VideoSearchPort.Page ownedSearch(Request input, VideoSearchPort.Search search, CallControl control) {
