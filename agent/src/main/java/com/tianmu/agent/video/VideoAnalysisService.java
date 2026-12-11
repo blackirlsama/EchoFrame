@@ -62,6 +62,20 @@ public final class VideoAnalysisService {
         this(config, ports, cache, tracer, model, model, new VideoAnalysisFlights());
     }
     public VideoContent.Facts analyze(long videoId, Long start, Long end, String focus, AccessScope scope, CallControl control) {
+        return analyze(videoId, start, end, focus, scope, control, false, false);
+    }
+
+    public VideoContent.Facts refresh(long videoId, Long start, Long end, String focus, AccessScope scope, CallControl control) {
+        return analyze(videoId, start, end, focus, scope, control, true, false);
+    }
+
+    public VideoContent.Facts readScreenText(long videoId, long start, long end, AccessScope scope,
+                                             CallControl control, boolean forceRefresh) {
+        return analyze(videoId, start, end, ScreenTextEvidence.FOCUS, scope, control, forceRefresh, true);
+    }
+
+    private VideoContent.Facts analyze(long videoId, Long start, Long end, String focus, AccessScope scope,
+                                       CallControl control, boolean forceRefresh, boolean screenText) {
         VideoAnalysisFlights.checkpoint(control);
         if (!scope.readableVideoIds().contains(videoId)) throw new AgentException("FORBIDDEN", "Video outside prepared scope");
         if (!config.enabled()) throw new AgentException("VIDEO_CONTENT_UNAVAILABLE", "Video understanding is not configured; do not claim to have watched the video");
@@ -79,20 +93,24 @@ public final class VideoAnalysisService {
                 understanding.strategy().equals("speech-assisted-vision-v1")?"generic_v6_timed":"generic_v7_independent_av"));
         TraceAttributes.apply(Span.current(),Map.of("video.understanding_strategy",understanding.strategy()));
         var sampling = sampling(control);
-        String key = cacheKey(scope,source,from,to,sampling);
-        VideoContent.Facts prior = cached(key,source,from,to);
-        TraceAttributes.apply(Span.current(),Map.of("video.cache_hit",prior != null));
-        if (prior != null) { VideoAnalysisFlights.checkpoint(control);recent.remember(namespace(scope,source,sampling),key,prior);TraceAttributes.apply(Span.current(),Map.of("video.cache_age_ms",Math.max(0,Duration.between(prior.analyzedAt(),Instant.now()).toMillis())));recordCoverage(prior);return prior; }
-        VideoContent.Facts result = flights.run(key, control, () -> {
-            VideoContent.Facts cached = cached(key,source,from,to);
-            if (cached != null) return cached;
-            return analyzeUncached(videoId, from, to, FACT_FOCUS, scope, source, port, key, sampling, control);
+        String genericKey = cacheKey(scope, source, from, to, sampling);
+        String key = screenText ? hash(genericKey + ":screen-text-v1") : genericKey;
+        VideoContent.Facts prior = forceRefresh ? null : cached(key, source, from, to);
+        TraceAttributes.apply(Span.current(), Map.of("video.cache_hit", prior != null, "video.force_refresh", forceRefresh));
+        if (prior != null) { VideoAnalysisFlights.checkpoint(control);if (!screenText) recent.remember(namespace(scope,source,sampling),key,prior);TraceAttributes.apply(Span.current(),Map.of("video.cache_age_ms",Math.max(0,Duration.between(prior.analyzedAt(),Instant.now()).toMillis())));recordCoverage(prior);return prior; }
+        Supplier<VideoContent.Facts> fresh = () -> analyzeUncached(
+                videoId, from, to, screenText ? ScreenTextEvidence.FOCUS : FACT_FOCUS, scope, source, port, key, sampling, control);
+        VideoContent.Facts result = forceRefresh ? fresh.get() : flights.run(key, control, () -> {
+            VideoContent.Facts cached = cached(key, source, from, to);
+            return cached == null ? fresh.get() : cached;
         });
         VideoAnalysisFlights.checkpoint(control);
         VideoContent.Source current = stage("video.source", () -> port.source(videoId, scope, control));
         if (!source.equals(current)) throw new AgentException("INVALID_EVIDENCE", "Video source changed during analysis");
         VideoAnalysisFlights.checkpoint(control);
-        recent.remember(namespace(scope,source,sampling),key,result);recordCoverage(result);return result;
+        if (!screenText) recent.remember(namespace(scope, source, sampling), key, result);
+        recordCoverage(result);
+        return result;
     }
     private VideoContent.Sampling sampling(CallControl control) {
         return control.frozenContext() == null ? samplingPolicy.snapshot() : control.frozenContext().videoSampling();
@@ -101,6 +119,7 @@ public final class VideoAnalysisService {
         String revision = understanding.strategy().equals("speech-assisted-vision-v1")
                 ? "video-facts-v6:timed-transcript:sampled12:generic-v1"
                 : "video-facts-v7:independent-av:sampled12:generic-v1";
+        if (from > 0 || to < source.durationMs()) revision += ":bounded-text-v4";
         if (sampling != null) revision += ":" + sampling.cacheIdentity();
         return hash(String.join("|", List.of(scope.tenantId(), scope.userId(), Long.toString(source.videoId()), source.sourceVersion(),
                 Long.toString(from), Long.toString(to), config.baseUrl().toString(), config.provider(), config.model(),
@@ -242,7 +261,8 @@ public final class VideoAnalysisService {
         });
         VideoFactsValidator.media(source, media, from, to, limit);
         var result=understanding.understand(control,
-            audioControl -> !transcriptionModel().isBlank() && media.audioBase64()!=null && !media.audioBase64().isBlank()
+            audioControl -> !ScreenTextEvidence.FOCUS.equals(focus) && !transcriptionModel().isBlank()
+                    && media.audioBase64()!=null && !media.audioBase64().isBlank()
                 ? stage("video.model.transcription", () -> transcription.transcribeTimed(media.audioBase64(),from,to,audioControl)) : null,
             (speech,visualControl) -> stage("video.model.vision", () -> vision.understand(media,focus,speech,visualControl)));
         var timed=result.transcript();

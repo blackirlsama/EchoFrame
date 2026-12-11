@@ -671,24 +671,59 @@ public final class FeedbackAnalysisService {
     public record HistoricalQuotes(List<HistoricalQuote> rows,int matched,int offset){}
 
     /** Host presentation only. Selected replies can expose a parent only when it is present in the same snapshot. */
-    public HistoricalQuotes historicalQuotes(Asset asset,String query,int offset,int limit,CallControl control){
-        return historicalQuotes(query,offset,limit,sink->{
+    public HistoricalQuotes historicalQuotes(Asset asset,String query,Long exactLikes,Integer topLiked,int offset,int limit,CallControl control){
+        return historicalQuotes(query,exactLikes,topLiked,offset,limit,sink->{
             for(var chunk:asset.snapshot().chunks()){
                 control.checkpoint();
                 for(var unit:objects.get(chunk,Unit[].class))sink.accept(unit);
             }
         });
     }
-    HistoricalQuotes historicalQuotes(String query,int offset,int limit,
+    HistoricalQuotes historicalQuotes(String query,Long exactLikes,Integer topLiked,int offset,int limit,
                                        java.util.function.Consumer<java.util.function.Consumer<Unit>> originals){
         var literal=feedbackSearchPattern(query,offset,limit);
+        if (topLiked != null) {
+            if (topLiked < 1 || topLiked > 10 || exactLikes != null)
+                throw new AgentException("INVALID_ARGUMENTS", "Invalid historical quote ranking");
+            return rankedHistoricalQuotes(literal, topLiked, offset, limit, originals);
+        }
         int[] matches={0};
         var picked=new ArrayList<Unit>();
+        var exact = new ArrayList<Unit>(2);
         originals.accept(unit->{
+            if (exactLikes != null) {
+                if (unit.source() != Source.COMMENT || !exactLikes.equals(unit.likeCount())) return;
+                if (exact.size() < 2) exact.add(unit);
+            }
             if(!literal.matcher(unit.text()).find())return;
             if(matches[0]>=offset && picked.size()<limit)picked.add(unit);
             matches[0]++;
         });
+        if (matches[0] == 0 && exact.size() == 1) {
+            matches[0] = 1;
+            if (offset == 0) picked.add(exact.get(0));
+        }
+        return quotePage(picked, matches[0], offset, originals);
+    }
+
+    private HistoricalQuotes rankedHistoricalQuotes(java.util.regex.Pattern literal, int topLiked, int offset, int limit,
+            java.util.function.Consumer<java.util.function.Consumer<Unit>> originals) {
+        var ranking = Comparator.<Unit>comparingLong(Unit::likeCount).reversed().thenComparing(Unit::id);
+        var best = new PriorityQueue<Unit>(topLiked, ranking.reversed());
+        originals.accept(unit -> {
+            if (unit.source() != Source.COMMENT || unit.likeCount() == null || !literal.matcher(unit.text()).find()) return;
+            if (best.size() < topLiked) best.offer(unit);
+            else if (ranking.compare(unit, best.element()) < 0) {
+                best.remove();
+                best.offer(unit);
+            }
+        });
+        var page = best.stream().sorted(ranking).skip(offset).limit(limit).toList();
+        return quotePage(page, best.size(), offset, originals);
+    }
+
+    private HistoricalQuotes quotePage(List<Unit> picked, int matched, int offset,
+            java.util.function.Consumer<java.util.function.Consumer<Unit>> originals) {
         var parentIds=new HashMap<String,String>();
         for(var unit:picked){
             String parentId=directParentId(unit);
@@ -699,7 +734,7 @@ public final class FeedbackAnalysisService {
         if(!pending.isEmpty())
             originals.accept(unit->{if(pending.remove(unit.id()))parentTexts.put(unit.id(),unit.text());});
         return new HistoricalQuotes(picked.stream()
-                .map(unit->new HistoricalQuote(unit,parentTexts.get(parentIds.get(unit.id())))).toList(),matches[0],offset);
+                .map(unit->new HistoricalQuote(unit,parentTexts.get(parentIds.get(unit.id())))).toList(),matched,offset);
     }
     private static String directParentId(Unit unit){
         if(unit.source()!=Source.COMMENT || unit.replyContext().isBlank())return null;

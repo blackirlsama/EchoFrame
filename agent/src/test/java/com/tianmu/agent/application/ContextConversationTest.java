@@ -18,7 +18,8 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@SpringBootTest(properties="harness.trace.directory=./target/test-traces/context-conversation")
+@SpringBootTest(properties={"harness.trace.directory=./target/test-traces/context-conversation",
+        "agent.preparation.mode=legacy-rules", "agent.preparation.emotion-enabled=true"})
 @AutoConfigureMockMvc
 class ContextConversationTest {
     @Autowired MockMvc mvc;

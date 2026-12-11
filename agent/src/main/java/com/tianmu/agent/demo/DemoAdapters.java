@@ -27,9 +27,41 @@ public class DemoAdapters {
             int from=Math.min(q.offset(),items.size()),to=Math.min(items.size(),from+q.limit());return new com.tianmu.agent.query.VideoSearchPort.Page(items.subList(from,to),to,to<items.size());
         };
     }
-    /** Offline fixtures for three independent preparation branches. */
+    /** Offline fixture for unified planning and the explicit legacy preparation modes. */
     @Bean @Profile("!deepseek") PreparationModelPort demoPreparationModel() {
         return new PreparationModelPort() {
+            @Override
+            public PreparationPlan plan(Input input, List<com.tianmu.agent.query.VideoSearchPort.Candidate> candidates,
+                                        CallControl control) {
+                control.checkpoint();
+                var task = TaskMeaning.defaults().resolve(input.query(), input.businessDate(), input.requestedAt(), input.memory());
+                String primary = switch (task.type()) {
+                    case "video.metric" -> "video-metrics";
+                    case "audience.report" -> "audience-report";
+                    case "danmaku.report", "danmaku.overview" -> "danmaku-analysis";
+                    case "comments.analysis" -> "comment-analysis";
+                    case "video.content" -> "video-content";
+                    default -> "conversation";
+                };
+                var reading = task.reading();
+                PlanTimeRange dates = null;
+                var formatter = java.time.format.DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss");
+                if (task.typed() instanceof com.tianmu.agent.core.TaskConditions.Report report) {
+                    var range = report.query();
+                    dates = range.allTime() ? new PlanTimeRange(TimeMode.ALL_TIME, null, null)
+                            : new PlanTimeRange(TimeMode.EXPLICIT, formatter.format(range.start()), formatter.format(range.end()));
+                } else if (task.typed() instanceof com.tianmu.agent.core.TaskConditions.Metric metric) {
+                    dates = new PlanTimeRange(TimeMode.EXPLICIT, formatter.format(metric.date().atStartOfDay()),
+                            formatter.format(metric.date().plusDays(1).atStartOfDay()));
+                }
+                return new PreparationPlan(primary, List.of(), List.of(), reading == null ? Set.of() : reading.sources(),
+                        reading != null && reading.reportRequired() ? DeliveryMode.REPORT : DeliveryMode.QUICK_CHAT,
+                        reading == null ? "" : reading.reportFocus(), dates,
+                        reading == null || reading.videoStartMs() == null ? null
+                                : new PlanPlaybackRange(reading.videoStartMs(), reading.videoEndMs()),
+                        reading != null && reading.forceReanalysis(), false, false, false, false, null, ClarificationIssue.NONE, List.of());
+            }
+
             public Intent intent(Input input, CallControl control) {
                 control.checkpoint();
                 try {

@@ -20,7 +20,7 @@ public final class BusinessTaskExecutionPolicy implements TaskExecutionPolicy {
     public BusinessTaskExecutionPolicy() { this.reportRouting = false; }
     @org.springframework.beans.factory.annotation.Autowired
     public BusinessTaskExecutionPolicy(PreparationPolicy preparation) {
-        this.reportRouting = preparation.reportRuleRouting();
+        this.reportRouting = preparation.reportExecutionAcceleration();
     }
 
     public int maxTurns(Input input,int configured) {
@@ -47,7 +47,7 @@ public final class BusinessTaskExecutionPolicy implements TaskExecutionPolicy {
     }
 
     private boolean ruleRoutingEnabled(Input input) {
-        return input.acceptedPolicy() == null ? reportRouting : Boolean.TRUE.equals(input.acceptedPolicy().timeouts().reportRuleRouting());
+        return input.acceptedPolicy() == null ? reportRouting : input.acceptedPolicy().timeouts().reportAccelerationEnabled();
     }
 
     private boolean scopedReport(Input input) {

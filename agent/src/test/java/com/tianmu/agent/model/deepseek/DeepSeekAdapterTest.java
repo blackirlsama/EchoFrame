@@ -28,6 +28,34 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class DeepSeekAdapterTest {
     final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+
+    @Test void preparationAcceptsAnEmptyClarificationFlagOnlyWithAnExplicitNoQuestionShape() throws Exception {
+        var value = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree("""
+                {
+                  "primary": "audience-report", "related": [], "matchedVideoIds": ["21"],
+                  "sources": ["video", "comment"], "deliveryMode": "report", "reportFocus": "",
+                  "timeRange": {"mode": "all_time", "start": null, "end": null}, "playbackRange": null,
+                  "forceReanalysis": true, "forceVideoRefresh": true, "screenTextOnly": false, "continuePriorFocus": true,
+                  "needsClarification": null, "clarificationQuestion": null, "issue": "NONE", "missingFields": []
+                }
+                """);
+        var plan = DeepSeekPreparationModel.parsePlan(value);
+        assertFalse(plan.needsClarification());
+        assertTrue(plan.forceVideoRefresh());
+
+        var withMissing = value.deepCopy();
+        withMissing.put("issue", "MISSING_FIELDS");
+        withMissing.putArray("missingFields").add("time_range");
+        assertThrows(IllegalArgumentException.class, () -> DeepSeekPreparationModel.parsePlan(withMissing));
+
+        var withQuestion = value.deepCopy();
+        withQuestion.put("clarificationQuestion", "要处理哪段视频？");
+        assertThrows(IllegalArgumentException.class, () -> DeepSeekPreparationModel.parsePlan(withQuestion));
+
+        value.remove("needsClarification");
+        assertThrows(IllegalArgumentException.class, () -> DeepSeekPreparationModel.parsePlan(value));
+    }
+
     HttpServer server;
     DeepSeekProperties properties;
     DeepSeekClient client;

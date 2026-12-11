@@ -10,6 +10,7 @@ import com.tianmu.agent.video.VisionModelPort.DanmakuPictureSelection;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 import java.nio.file.*;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -71,14 +72,15 @@ class FeedbackEditorialLayoutTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void captionsSampledFramesWithoutAUsableObservation(boolean blankObservation) {
+    @NullAndEmptySource
+    @ValueSource(strings = {"00:02 画面右侧的小屏幕据称列出 25 档、30 档、40 档和 50 档。原片使用另一台设备展示手动拨轮。"})
+    void captionsSampledFramesWithoutAUsableObservation(String observation) {
         long at = 2_000L;
         var frame = new VideoContent.Frame(at, "Zm9v");
         var facts = mock(VideoContent.Facts.class);
         when(facts.sampledAtMs()).thenReturn(List.of(at));
-        when(facts.moments()).thenReturn(blankObservation
-                ? List.of(new VideoContent.Moment(at, "  \t")) : List.of());
+        when(facts.moments()).thenReturn(observation == null
+                ? List.of() : List.of(new VideoContent.Moment(at, observation)));
         var topic = new FeedbackReportJson.TopicView("T1", "拨轮", "观众讨论设置。", "",
                 1, 0, List.of(), List.of(at));
         var report = captionReport(topic, facts.sampledAtMs(), List.of());

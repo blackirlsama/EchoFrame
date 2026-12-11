@@ -34,11 +34,12 @@ public final class ExecutionPolicyFactory {
         var deadline=acceptedAt.plus(loop.requestTimeout());
         String projection = context.tailProjectionEnabled() ? ExecutionPolicySnapshot.Context.CURRENT_PROJECTION
                 : ExecutionPolicySnapshot.Context.LEGACY_PROJECTION;
-        String preparationRevision = models == null ? "preparation-v1" : models.revision(projection);
+        String preparationRevision = models == null ? "preparation-v1" : models.revision(projection, preparation.aiFirst());
         return new ExecutionPolicySnapshot("1","agent-execution-v1",null,acceptedAt,deadline,deadline,"PREPARATION",
             new ExecutionPolicySnapshot.Foreground(loop.maxModelCalls(),loop.maxTokens(),loop.tokenReservation(),loop.maxTurns(),loop.maxTurns(),loop.consecutiveToolFailures(),loop.finalizeEnabled(),"analysis-turns-v1"),
             new ExecutionPolicySnapshot.Timeouts(loop.modelTimeout().toMillis(),loop.toolTimeout().toMillis(),loop.finalizeTimeout().toMillis(),120000,
-                preparation.faqTimeout().toMillis(),preparation.understandingTimeout().toMillis(),preparation.emotionTimeout().toMillis(),preparation.intentTimeout().toMillis(),preparation.deterministicRouting(),preparation.emotionEnabled(),preparation.reportRuleRouting()?Boolean.TRUE:null),
+                preparation.faqTimeout().toMillis(),preparation.understandingTimeout().toMillis(),preparation.emotionTimeout().toMillis(),preparation.intentTimeout().toMillis(),preparation.deterministicRouting(),preparation.emotionEnabled(),preparation.reportRuleRouting()?Boolean.TRUE:null,
+                preparation.mode().name(), preparation.reportExecutionAcceleration()),
             new ExecutionPolicySnapshot.Context(context.maxInputBytes(),context.maxHistoryBytes(),context.recentMaxMessages(),context.recentMaxBytes(),"1.0",
                     projection,"slots-v1",new com.tianmu.agent.core.VideoContent.Sampling(
                             com.tianmu.agent.core.VideoContent.Sampling.DURATION_BANDS, sampling.shortFrames(), sampling.mediumFrames())),

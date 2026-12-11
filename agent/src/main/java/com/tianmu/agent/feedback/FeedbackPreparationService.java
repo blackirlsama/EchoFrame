@@ -98,7 +98,12 @@ public final class FeedbackPreparationService {
 
     public FeedbackAnalysisService.HistoricalQuotes historicalQuotes(UUID id, AccessScope owner,
             String query, int offset, int limit, CallControl control) {
-        return analysis.historicalQuotes(query,offset,limit,sink->readOriginalUnits(id,owner,control,sink));
+        return historicalQuotes(id,owner,query,null,null,offset,limit,control);
+    }
+
+    public FeedbackAnalysisService.HistoricalQuotes historicalQuotes(UUID id, AccessScope owner,
+            String query, Long exactLikes, Integer topLiked, int offset, int limit, CallControl control) {
+        return analysis.historicalQuotes(query,exactLikes,topLiked,offset,limit,sink->readOriginalUnits(id,owner,control,sink));
     }
 
     private void readOriginals(UUID id, AccessScope owner, CallControl control,

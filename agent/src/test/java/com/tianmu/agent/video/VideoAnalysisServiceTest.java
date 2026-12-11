@@ -118,6 +118,30 @@ class VideoAnalysisServiceTest {
         assertThrows(AgentException.class,()->service.analyze(7,null,null,"",new AccessScope("tenant","viewer",Set.of()),control()));
         verify(vision,times(1)).understand(any(),eq(VideoAnalysisService.FACT_FOCUS),anyString(),any());
     }
+    @Test void forcedRefreshReadsTheSameRangeAgainAndReplacesTheCachedFacts() {
+        var beans = new StaticListableBeanFactory();
+        beans.addBean("video", port(new AtomicInteger()));
+        var vision = mock(VisionModelPort.class);
+        when(vision.understand(any(), anyString(), anyString(), any()))
+                .thenReturn(JSON.createObjectNode().put("summary", "旧场景").set("moments", JSON.createArrayNode()))
+                .thenReturn(JSON.createObjectNode().put("summary", "重看后的场景").set("moments", JSON.createArrayNode()));
+        var service = new VideoAnalysisService(new VideoModelProperties(true, "compatible",
+                URI.create("https://vision.example"), "test-key", "vision", ""),
+                beans.getBeanProvider(VideoContentPort.class),
+                new VideoContentCache(beans.getBeanProvider(javax.sql.DataSource.class), JSON),
+                OpenTelemetry.noop().getTracer("test"), vision, mock(TranscriptionPort.class), new VideoAnalysisFlights());
+        var caller = owner("viewer");
+
+        assertEquals("旧场景", service.analyze(7, null, null, "", caller, control()).summary());
+        var refreshed = service.refresh(7, null, null, "", caller, control());
+        assertEquals("重看后的场景", refreshed.summary());
+        assertEquals(refreshed, service.analyze(7, null, null, "", caller, control()));
+        var outsider = new AccessScope("tenant", "viewer", Set.of());
+        assertEquals("FORBIDDEN", assertThrows(AgentException.class,
+                () -> service.refresh(7, null, null, "", outsider, control())).code());
+        verify(vision, times(2)).understand(any(), anyString(), anyString(), any());
+    }
+
     @Test void differentlyWordedQuestionsReuseGenericFactsAndStillReauthorize() {
         var beans=new StaticListableBeanFactory();var authorizations=new AtomicInteger();beans.addBean("video",port(authorizations));
         var vision=mock(VisionModelPort.class);
@@ -278,7 +302,8 @@ class VideoAnalysisServiceTest {
         assertEquals("disabled", payload.path("thinking").path("type").asText());
         var content = payload.path("messages").get(0).path("content");
         String instruction = content.get(0).path("text").asText();
-        assertTrue(instruction.contains("相机续航测试"));
+        assertFalse(instruction.contains("相机续航测试"));
+        assertTrue(instruction.contains("外观相近的小配件"));
         assertTrue(instruction.contains("描述必须以该帧文字为准"));
         assertFalse(instruction.contains("参考话题"));
         assertEquals("atMs=500", content.get(1).path("text").asText());
@@ -332,7 +357,8 @@ class VideoAnalysisServiceTest {
         verify(http, times(1)).sendAsync(request.capture(), any(HttpResponse.BodyHandler.class));
         assertEquals("/v1/coding_plan/vlm", request.getValue().uri().getPath());
         String prompt = publishedBody(request.getValue()).path("prompt").asText();
-        assertTrue(prompt.contains("森林奇遇短片"));
+        assertFalse(prompt.contains("森林奇遇短片"));
+        assertTrue(prompt.contains("外观相近的小配件"));
         assertTrue(prompt.contains("描述必须以该帧文字为准"));
         assertFalse(prompt.contains("参考话题"));
     }

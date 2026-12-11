@@ -68,25 +68,31 @@ public final class HistoricalReportReader {
         metadata.put("content",content);return metadata;
     }
 
-    public ToolResult deliverQuotes(Source source,String evidenceId,String query,int offset,int limit,
+    public ToolResult deliverQuotes(Source source,String evidenceId,String query,Long exactLikes,Integer topLiked,int offset,int limit,
                                     com.tianmu.agent.runtime.control.CallControl control){
         if(source.evidence().feedback()==null)throw new AgentException("INVALID_EVIDENCE","This report has no feedback snapshot");
         var asset=feedback.historicalAsset(source.evidence().feedback().jobId(),source.authorized());
         boolean representative=com.tianmu.agent.feedback.FeedbackCompression.representativeVersion(asset.request().rulesVersion());
         if(representative && preparation==null)throw new AgentException("RESULT_NOT_FOUND","Report source snapshot unavailable");
-        var page=representative ? preparation.historicalQuotes(asset.jobId(),source.authorized(),query,offset,limit,control)
-                : feedback.historicalQuotes(asset,query,offset,limit,control);
+        var page=representative ? preparation.historicalQuotes(asset.jobId(),source.authorized(),query,exactLikes,topLiked,offset,limit,control)
+                : feedback.historicalQuotes(asset,query,exactLikes,topLiked,offset,limit,control);
         var zone=DanmakuTypes.ZONE;
         var generated=source.report().createdAt().atZone(zone).format(java.time.format.DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss"));
         var cutoff=asset.request().query().end().minusNanos(1).toLocalDate();
         var text=new StringBuilder("报告生成时间（北京时间）：").append(generated)
                 .append("\n\n反馈数据截止日（北京时间）：").append(cutoff)
-                .append("\n\n在这份报告的留存原话中，关键词命中 ").append(page.matched()).append(" 条。");
+                .append("\n\n在这份报告的留存原话中，");
+        if (topLiked != null) text.append("按赞数由高到低列出 ");
+        else if (exactLikes != null) text.append("按指定赞数找到 ");
+        else text.append("关键词命中 ");
+        text.append(page.matched()).append(" 条。");
         int displayed=0;
         for(var row:page.rows()){
             var unit=row.original();
             String sourceName=unit.source()==FeedbackAnalysis.Source.COMMENT?"评论":"弹幕";
-            var item=new StringBuilder("\n\n").append(offset+displayed+1).append("．").append(sourceName).append("原话\n\n");
+            var item=new StringBuilder("\n\n").append(offset+displayed+1).append("．").append(sourceName).append("原话");
+            if ((exactLikes != null || topLiked != null) && unit.likeCount() != null) item.append("（").append(unit.likeCount()).append(" 赞）");
+            item.append("\n\n");
             quote(item,unit.text());
             if(row.parentText()!=null){
                 item.append("\n\n回复上文\n\n");
@@ -100,6 +106,10 @@ public final class HistoricalReportReader {
         int next=Math.min(page.matched(),offset+displayed);
         if(next<page.matched())text.append("\n\n还有 ").append(page.matched()-next)
                 .append(" 条。可在同一份报告里继续查这个关键词，从第 ").append(next+1).append(" 条开始。");
+        if ((exactLikes != null || topLiked != null) && next == page.matched()) {
+            text.append("\n\n你可以继续在这份报告里按关键词查看其他原话。");
+            if (displayed > 0) text.append("如果需要，我也可以沿用这份报告的范围，为这个话题生成专题报告。");
+        }
         var receipt=Map.<String,Object>of("historical",true,"matched_records",page.matched(),
                 "next_offset",next,"complete",next==page.matched());
         return new ToolResult("search_feedback",receipt,evidenceId,new Answer(text.toString(),List.of(evidenceId),List.of(),true));

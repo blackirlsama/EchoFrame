@@ -66,7 +66,7 @@ public class PreparationService implements AutoCloseable {
         var businessDate=businessClock==null?run.businessDate:requestedAt.atZone(com.tianmu.agent.core.DanmakuTypes.ZONE).toLocalDate();
         var runPolicy=RunPolicies.preparation(run,policy);
         var executionPolicy = run.executionPolicy();
-        if(executionPolicy != null && !executionPolicy.model().preparationRevision().equals(model.revision(executionPolicy.context().projectionVersion())))
+        if(executionPolicy != null && !executionPolicy.model().preparationRevision().equals(model.revision(executionPolicy.context().projectionVersion(),runPolicy.aiFirst())))
             throw new AgentException("MODEL_REVISION_UNAVAILABLE","Pinned preparation model is unavailable");
         contexts.load(run);
         var memoryReply=contexts.memoryRequest(run);
@@ -99,6 +99,20 @@ public class PreparationService implements AutoCloseable {
             skip(run,"intent","CROSS_ACCOUNT_FORBIDDEN");skipEmotion(run,"CROSS_ACCOUNT_FORBIDDEN");
             return new Result(Route.CLARIFY,new PreparedRequest(run.message,query,Emotion.UNKNOWN,degraded,skipped),null,refusal);
         }
+        if (runPolicy.aiFirst()) return prepareWithPlanner(run, query, input, runPolicy, degraded, skipped);
+        if (runPolicy.reportRuleRouting()) {
+            String conflict = AnalysisSourceSelection.visualConflictRequest(query);
+            if (conflict != null) {
+                String question = AnalysisSourceSelection.visualConflictQuestion(conflict);
+                skipped.addAll(Set.of("intent", "understanding", "emotion", "rewrite"));
+                harness.stage(run, "agent.prepare.validate", null, null, rule(),
+                        () -> Optional.of(new Clarification(true, question)));
+                skip(run, "intent", "CLARIFICATION_REQUIRED");
+                skipEmotion(run, "CLARIFICATION_REQUIRED");
+                return new Result(Route.CLARIFY,
+                        new PreparedRequest(run.message, query, Emotion.UNKNOWN, degraded, skipped), null, question);
+            }
+        }
         var contextResolution=contextResolver.resolve(new com.tianmu.agent.application.PreparationContextResolver.Request(
                 run.id,run.message,query,businessDate,run.owner,run.memory(),run.pageContext(),!runPolicy.deterministicRouting()),
                 ()->run.callControl(deadline(run,runPolicy.understandingTimeout()),run.cancellation()),new com.tianmu.agent.application.PreparationContextResolver.Stages(){
@@ -129,8 +143,8 @@ public class PreparationService implements AutoCloseable {
                     contextResolution, runPolicy, degraded, skipped);
             if (direct.isPresent()) return direct.get();
         }
-        if(resourceLookup && !semanticLookup
-                && (runPolicy.deterministicRouting() || runPolicy.reportRuleRouting() && (historicalReport || selectionRequired))){
+        if (resourceLookup && (runPolicy.deterministicRouting()
+                || runPolicy.reportRuleRouting() && (historicalReport || selectionRequired))) {
             skipped.addAll(Set.of("intent","understanding","emotion","rewrite"));
             skip(run, "intent", "RESOURCE_LOOKUP"); skip(run, "validate", "RESOURCE_LOOKUP"); skipEmotion(run, "RESOURCE_LOOKUP");
             return new Result(Route.HARNESS,new PreparedRequest(run.message,query,Emotion.UNKNOWN,degraded,skipped,Intent.OTHER,
@@ -338,6 +352,82 @@ public class PreparationService implements AutoCloseable {
      * Host-side semantic pass over the owner's own catalog. The model may only pick ids from the
      * host list; authorization, uniqueness and the final task grammar remain server decisions.
      */
+    private Result prepareWithPlanner(RunState run, String query, Input initial, PreparationPolicy runPolicy,
+                                      Set<String> degraded, Set<String> skipped) {
+        var ids = AiFirstTaskPlanner.explicitVideoIds(query);
+        var originalIds = AiFirstTaskPlanner.explicitVideoIds(run.message);
+        if (!ids.containsAll(originalIds)) throw new AgentException("TASK_CONSTRAINT_VIOLATION",
+                "Input transformation changed the explicit video target");
+        for (long id : ids) if (!run.owner.readableVideoIds().contains(id))
+            throw new AgentException("FORBIDDEN", "Video is outside the authenticated scope");
+        if (ids.size() > 1)
+            return new Result(Route.CLARIFY, new PreparedRequest(run.message, query, Emotion.UNKNOWN, degraded, skipped),
+                    null, "这次要分析哪一个视频？请先选定一条。");
+        Long explicitId = ids.isEmpty() ? null : ids.get(0);
+        Instant end = deadline(run, runPolicy.understandingTimeout());
+        var request = new com.tianmu.agent.application.PreparationContextResolver.Request(run.id, run.message, query,
+                initial.businessDate(), run.owner, run.memory(), run.pageContext());
+        var resolverStages = new com.tianmu.agent.application.PreparationContextResolver.Stages() {
+            public <T> T call(String name, java.util.function.Supplier<T> action) {
+                return harness.stage(run, name, null, null, Map.of(), action);
+            }
+        };
+        var context = contextResolver.plannerContext(request, explicitId,
+                () -> run.callControl(end, run.cancellation()), resolverStages);
+        var input = new Input(query, initial.businessDate(), run.owner, context.memory(), initial.requestedAt(),
+                intentCandidates == null ? List.of() : intentCandidates.candidates(run.owner));
+        run.emit("PROGRESS", Map.of("stage", "preparing"));
+        skipped.addAll(Set.of("intent", "understanding", "rewrite"));
+        var planner = submit(run, "planner", end, input, c -> model.plan(input, context.candidates().items(), c));
+        Instant emotionEnd = deadline(run, runPolicy.emotionTimeout());
+        var emotionBranch = runPolicy.emotionEnabled()
+                ? submit(run, "emotion", emotionEnd, input, c -> model.emotion(input, c)) : null;
+        if (emotionBranch == null) skipEmotion(run, "CONFIG_DISABLED");
+        try {
+            var plan = await(run, planner, end);
+            var emotion = readyEmotion(run, emotionBranch, emotionEnd, degraded, skipped);
+            return harness.stage(run, "agent.prepare.merge", null, null, Map.of("node.type", "ROUTING"), () -> {
+                var prepared = new AiFirstTaskPlanner(meaning).resolve(input, plan, context, explicitId, id ->
+                        contextResolver.plannerDuration(id, run.owner,
+                                run.callControl(deadline(run, runPolicy.understandingTimeout()), run.cancellation())));
+                var spec = prepared.specification();
+                var recognition = prepared.recognition();
+                var reason = new Resolution("unclassified", spec == null ? "unclassified" : spec.type(),
+                        "AI_PLANNED", List.of(), prepared.clarification() == null ? "NONE" : prepared.reason());
+                var result = new PreparedRequest(run.message, query, emotion, degraded, skipped, recognition.intent(),
+                        spec, recognition, reason);
+                if (prepared.clarification() != null) return new Result(Route.CLARIFY, result, null, prepared.clarification());
+                authorizeTask(spec, run.owner);
+                String selected = positiveVideoId(spec.conditions().get("video_id"));
+                var page = context.memory().environment();
+                if (selected == null && "unclassified".equals(spec.type())) {
+                    if (explicitId != null) selected = explicitId.toString();
+                    else if (plan.continuePriorFocus()) selected = focusVideoId(context.memory().focus());
+                    else if (context.matchingPage() && page != null) selected = page.videoId();
+                }
+                if (page != null && selected != null && !page.videoId().equals(selected)) page = null;
+                var memory = com.tianmu.agent.application.ConversationFocus.isolateVideoSwitch(context.memory(), page, selected);
+                boolean keepPrior = plan.continuePriorFocus() && memory.focus() != null && "unclassified".equals(spec.type());
+                if (!keepPrior) {
+                    var focus = com.tianmu.agent.application.ConversationFocus.confirmed(run.id, query, selected);
+                    memory = memory.withContext(page, focus);
+                }
+                run.memory(memory);
+                if (!keepPrior) bindFocus(run, spec);
+                return new Result(Route.HARNESS, result, null, null);
+            });
+        } catch (PreparationUnavailable | IllegalArgumentException e) {
+            degraded.add("planner");
+            skipped.add("emotion");
+            return new Result(Route.CLARIFY,
+                    new PreparedRequest(run.message, query, Emotion.UNKNOWN, degraded, skipped), null,
+                    "这次暂时没能确认要处理的内容，请稍后重试。");
+        } finally {
+            dispose(planner);
+            dispose(emotionBranch);
+        }
+    }
+
     private Optional<Result> semanticOwnedVideo(RunState run, String query, Input contextInput, String analysisQuery,
             LocalDate businessDate, Instant requestedAt, com.tianmu.agent.application.PreparationContextResolver.Resolved contextResolution,
             PreparationPolicy runPolicy, Set<String> degraded, Set<String> skipped) {

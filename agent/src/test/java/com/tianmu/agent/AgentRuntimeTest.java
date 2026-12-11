@@ -60,7 +60,7 @@ class AgentRuntimeTest {
         assertEquals("danmaku.overview",snapshot.task().specification().type());
         var q=((com.tianmu.agent.core.TaskConditions.Report)snapshot.task().specification().typed()).query();
         assertTrue(q.allTime());assertEquals(com.tianmu.agent.core.DanmakuTypes.ALL_TIME_START,q.start());
-        assertEquals(2,snapshot.preparationCalls());assertFalse(snapshot.answer().evidenceIds().isEmpty());
+        assertEquals(1,snapshot.preparationCalls());assertFalse(snapshot.answer().evidenceIds().isEmpty());
         assertTrue(snapshot.preparation().skippedStages().contains("emotion"));
     }
     @Test void serviceEntryPassesPreparedQueryToHarnessWithOwnedEvidence() throws Exception {

@@ -21,9 +21,45 @@ public final class ResourceSelection {
     private static final String QUOTE_ACTION="(?:给我|帮我|把|查|找|发|列|翻|展示|提供|引用|读|看|贴|复述|复制|附|带|放|这些|的|\\s)";
     private static final Pattern QUOTE_REFUSAL=Pattern.compile(REFUSAL+QUOTE_ACTION+"{0,8}"+QUOTES
             +"|"+QUOTES+"[\\s，,]{0,3}"+REFUSAL+"(?:了|"+QUOTE_ACTION+")");
-    static boolean requestsQuotes(String text){
+    public static boolean requestsQuotes(String text){
         return QUOTE_REQUEST.matcher(text).find() && !QUOTE_REFUSAL.matcher(text).find();
     }
+    private static final String LIKE_NUMBER = "(?<![0-9.])([0-9]{1,10})(?![0-9.])";
+    private static final Pattern EXACT_LIKES = Pattern.compile(
+            LIKE_NUMBER + "\\s*(?:个\\s*)?(?:点赞|赞)(?!\\s*(?:以上|以下|左右|上下|多))"
+            + "|(?:点赞数|赞数)\\s*(?:为|是|等于|=)\\s*" + LIKE_NUMBER);
+    private static final Pattern VAGUE_LIKES = Pattern.compile(
+            "(?:至少|不少于|不低于|超过|大于|小于|不到|最多|至多|不超过|大约|差不多|约莫|约|[0-9]\\s*[-至到~～])\\s*$");
+
+    public static Long exactHistoricalLikes(String text) {
+        var query = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFKC);
+        var matches = EXACT_LIKES.matcher(query);
+        Long result = null;
+        while (matches.find()) {
+            String before = query.substring(Math.max(0, matches.start() - 14), matches.start());
+            if (VAGUE_LIKES.matcher(before).find()) return null;
+            long likes = Long.parseLong(matches.group(1) == null ? matches.group(2) : matches.group(1));
+            if (result != null && result != likes) return null;
+            result = likes;
+        }
+        return result;
+    }
+
+    private static final String TOP_QUOTE_COUNT = "(?<![0-9])([1-9]|10|[一二两三四五六七八九十])(?![0-9])";
+    private static final String TOP_QUOTE_ORDER = "(?:最赞|点赞最多|获赞最高|赞数最多|获赞最多)";
+    private static final Pattern TOP_LIKED_QUOTES = Pattern.compile(
+            TOP_QUOTE_COUNT + "\\s*(?:条|则|句)\\s*" + TOP_QUOTE_ORDER
+            + "|" + TOP_QUOTE_ORDER + "的?\\s*(?:前\\s*)?" + TOP_QUOTE_COUNT + "\\s*(?:条|则|句)");
+
+    public static Integer topLikedHistoricalQuotes(String text) {
+        var match = TOP_LIKED_QUOTES.matcher(java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFKC));
+        if (!match.find()) return null;
+        String number = match.group(1) == null ? match.group(2) : match.group(1);
+        if (number.charAt(0) <= '9') return Integer.valueOf(number);
+        if ("两".equals(number)) return 2;
+        return "一二三四五六七八九十".indexOf(number) + 1;
+    }
+
     public static boolean historicalQuotes(Specification task){
         return task!=null && "resource.lookup".equals(task.type())
                 && Boolean.TRUE.equals(task.conditions().get("report_reference_required"))

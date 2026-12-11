@@ -12,7 +12,21 @@ public record ExecutionPolicySnapshot(String schemaVersion,String semanticsVersi
     public record Timeouts(long modelMillis,long toolMillis,long finalizeMillis,long videoToolMillis,long faqMillis,
             long understandingMillis,long emotionMillis,long intentMillis,boolean deterministicRouting,boolean emotionEnabled,
             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-            Boolean reportRuleRouting) {}
+            Boolean reportRuleRouting,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            String preparationMode,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            Boolean reportExecutionAcceleration) {
+        public Timeouts(long modelMillis,long toolMillis,long finalizeMillis,long videoToolMillis,long faqMillis,
+                long understandingMillis,long emotionMillis,long intentMillis,boolean deterministicRouting,
+                boolean emotionEnabled,Boolean reportRuleRouting) {
+            this(modelMillis,toolMillis,finalizeMillis,videoToolMillis,faqMillis,understandingMillis,
+                    emotionMillis,intentMillis,deterministicRouting,emotionEnabled,reportRuleRouting,null,null);
+        }
+        public boolean reportAccelerationEnabled() {
+            return Boolean.TRUE.equals(reportExecutionAcceleration == null ? reportRuleRouting : reportExecutionAcceleration);
+        }
+    }
     public record Context(int maxInputBytes,int maxHistoryBytes,int recentMessages,int recentBytes,
             String envelopeVersion,String projectionVersion,String slotPolicyVersion,
             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)

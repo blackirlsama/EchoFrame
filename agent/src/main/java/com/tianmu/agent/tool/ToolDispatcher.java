@@ -173,6 +173,8 @@ public class ToolDispatcher {
     public boolean parallelSafe(ToolCall call,RunState run){
         var tool=registry.admit(call.name(),run.execution().activeSkills(),snapshotTools(run));
         if(!tool.parallelSafe() && !tool.parallelSubmission())return false;
+        if (call.name().equals("analyze_video_content") && run.task() != null
+                && run.task().specification().analysis() != null && run.task().specification().analysis().screenTextOnly()) return false;
         if(call.name().equals("read_result")){
             var e=run.execution().evidence().get(Objects.toString(call.arguments().get("result_id"),""));
             return e!=null && e.lookup()==null && e.feedback()==null;
@@ -211,6 +213,7 @@ public class ToolDispatcher {
                 public Evidence registerDanmakuEvidence(com.tianmu.agent.core.DanmakuTypes.Dataset d){return business.registerDanmakuEvidence(policy,d);}
                 public void checkVideoQuery(long id){checkVideoQuery(id,null,null);}
                 public void checkVideoQuery(long id,Long a,Long b){business.checkVideoQuery(policy,id,a,b);checkReportTimeWindow(task);}
+                public com.tianmu.agent.core.AnalysisContract analysisContract(){return task==null?null:task.specification().analysis();}
                 public Optional<com.tianmu.agent.application.CurrentVideoWindow> currentVideoWindow(){return task==null?Optional.empty():com.tianmu.agent.application.CurrentVideoWindow.from(task.specification());}
                 public Evidence registerVideoEvidence(VideoContent.Facts f){return business.registerVideoEvidence(policy,f);}
                 public boolean permitsFeedbackVisionFallback() {
@@ -418,7 +421,11 @@ public class ToolDispatcher {
                 if(!com.tianmu.agent.application.ResourceSelection.historicalQuotes(run.task()==null?null:run.task().specification()))
                     throw new AgentException("REPRESENTATIVE_ONLY","Historical originals require an explicit quote request");
                 var source=reportSource(UUID.fromString(evidence.lookup().data().get("source_run_id").toString()),evidence.lookup().data().get("artifact_id").toString());
-                return reader().deliverQuotes(source,evidence.id(),query,offset,limit,run.callControl());
+                var frozenLikes = run.task().specification().conditions().get("historical_quote_likes");
+                Long exactLikes = frozenLikes instanceof Number value ? value.longValue() : null;
+                var frozenTop = run.task().specification().conditions().get("historical_quote_top_liked");
+                Integer topLiked = frozenTop instanceof Number value ? value.intValue() : null;
+                return reader().deliverQuotes(source,evidence.id(),query,exactLikes,topLiked,offset,limit,run.callControl());
             }
             if(evidence.feedback()==null)throw new AgentException("INVALID_EVIDENCE","Search requires completed feedback or a historical feedback report");
             var request=evidence.feedback().request();

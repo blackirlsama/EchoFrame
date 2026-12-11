@@ -102,6 +102,18 @@ class RepresentativeReportPipelineTest {
             var exactQuotes=preparation.historicalQuotes(job.id(),owner,"手机外放",0,10,control);
             assertEquals(1,exactQuotes.matched());
             assertEquals("手机外放，听不清楚",exactQuotes.rows().get(0).original().text());
+            var exactLikes = preparation.historicalQuotes(job.id(),owner,"音乐盖住说话声",120L,null,0,10,control);
+            assertEquals(1, exactLikes.matched());
+            assertEquals("背景音乐盖住人声了", exactLikes.rows().get(0).original().text());
+            assertEquals(120L, exactLikes.rows().get(0).original().likeCount());
+            assertEquals(0, preparation.historicalQuotes(job.id(),owner,"相同赞数也不能猜",1L,null,0,10,control).matched());
+            assertEquals(21, preparation.historicalQuotes(job.id(),owner,"音乐",1L,null,0,10,control).matched());
+            var rankedQuotes = preparation.historicalQuotes(job.id(),owner,"音乐",null,2,0,10,control);
+            assertEquals(2, rankedQuotes.matched());
+            assertEquals(List.of(120L, 1L), rankedQuotes.rows().stream().map(q -> q.original().likeCount()).toList());
+            var secondQuote = preparation.historicalQuotes(job.id(),owner,"音乐",null,2,1,10,control);
+            assertEquals(1, secondQuote.rows().size());
+            assertEquals(1L, secondQuote.rows().get(0).original().likeCount());
             assertEquals("太吵",preparation.historicalQuotes(job.id(),owner,"太吵",0,10,control).rows().get(0).original().text());
             assertEquals("FORBIDDEN",assertThrows(AgentException.class,()->preparation.historicalQuotes(job.id(),
                     new AccessScope("tenant","creator",Set.of()),"手机",0,10,control)).code());

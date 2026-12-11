@@ -6,7 +6,11 @@ import com.tianmu.agent.core.FeedbackAnalysis.VisionFallbackReason;
 import com.tianmu.agent.tool.*;
 import com.tianmu.agent.video.*;
 import org.springframework.stereotype.Component;
+import java.util.List;
 import java.util.Map;
+import java.util.Comparator;
+import java.util.stream.Collectors;
+import com.tianmu.agent.core.VideoContent;
 import java.util.Locale;
 
 @Component
@@ -33,13 +37,24 @@ public final class AnalyzeVideoContentTool implements AgentTool {
         Long start=call.arguments().containsKey("start_ms")?ToolArguments.integer(call,"start_ms"):null;
         Long end=call.arguments().containsKey("end_ms")?ToolArguments.integer(call,"end_ms"):null;
         var window=context.currentVideoWindow();
-        if(start==null && end==null && window.isPresent()) { start=window.get().initialStartMs(); end=window.get().endMs(); }
+        var contract = context.analysisContract();
+        boolean forceRefresh = contract != null && contract.forceVideoRefresh();
+        boolean screenText = contract != null && contract.screenTextOnly();
+        if (start == null && end == null) {
+            if (screenText) {
+                start = contract.videoStartMs();
+                end = contract.videoEndMs();
+            } else if (window.isPresent()) {
+                start = window.get().initialStartMs();
+                end = window.get().endMs();
+            }
+        }
         final Long selectedStart=start, selectedEnd=end;
         context.checkVideoQuery(id,selectedStart,selectedEnd);
         var emptyReport=context.screenReportBeforeVision(id);
         if (emptyReport.isPresent()) return emptyReport.get();
         String focus=call.arguments().containsKey("focus")?ToolArguments.text(call,"focus"):"";
-        if(video!=null && video.reuseEnabled() && window.isPresent()
+        if(!screenText && !forceRefresh && video!=null && video.reuseEnabled() && window.isPresent()
                 && selectedStart!=null && selectedStart==window.get().initialStartMs() && selectedEnd==window.get().endMs()){
             var parts=context.videoQuery(control->video.analyzeCurrent(id,selectedStart,selectedEnd,window.get().allowedStartMs(),focus,context.scope(),control));
             var materials=new java.util.ArrayList<Map<String,Object>>();var ids=new java.util.ArrayList<String>();
@@ -54,8 +69,13 @@ public final class AnalyzeVideoContentTool implements AgentTool {
             if(earliest>window.get().allowedStartMs())data.put("available_prior_range",Map.of("start_ms",window.get().allowedStartMs(),"end_ms",earliest));
             return new ToolResult(name(),data,ids.get(0),null,null,null,ids.subList(1,ids.size()));
         }
-        var facts=context.videoQuery(control -> video.analyze(id,selectedStart,selectedEnd,focus,context.scope(),control));
+        var facts = context.videoQuery(control -> {
+            if (screenText) return video.readScreenText(id, contract.videoStartMs(), contract.videoEndMs(), context.scope(), control, forceRefresh);
+            if (forceRefresh) return video.refresh(id, selectedStart, selectedEnd, focus, context.scope(), control);
+            return video.analyze(id, selectedStart, selectedEnd, focus, context.scope(), control);
+        });
         Evidence evidence=context.registerVideoEvidence(facts);
+        if (screenText) return screenTextAnswer(facts, evidence.id());
         Map<String,Object> content=json.convertValue(facts,new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>(){});
         var playback=Map.of("start",playbackTime(facts.startMs()),"end",playbackTime(facts.endMs()));
         var result = new java.util.LinkedHashMap<String,Object>();
@@ -65,6 +85,17 @@ public final class AnalyzeVideoContentTool implements AgentTool {
             result.put("available_prior_range", Map.of("start_ms",window.get().allowedStartMs(),"end_ms",facts.startMs()));
         return new ToolResult(name(),result,evidence.id());
     }
+    private ToolResult screenTextAnswer(VideoContent.Facts facts, String evidenceId) {
+        String readings = facts.moments().stream().sorted(Comparator.comparingLong(VideoContent.Moment::atMs))
+                .flatMap(moment -> moment.observation().lines()).distinct().collect(Collectors.joining("\n"));
+        String range = playbackTime(facts.startMs()) + "–" + playbackTime(facts.endMs());
+        String answer = readings.isEmpty() ? range + " 的抽样画面里，未能确认清楚可读的文字。"
+                : range + " 的抽样画面中能辨认到这些文字。\n\n" + readings
+                    + "\n\n只转述清楚可辨的主要文字。";
+        return new ToolResult(name(), Map.of("playback_range", range, "evidence_id", evidenceId),
+                evidenceId, new Answer(answer, List.of(evidenceId)));
+    }
+
     static String playbackTime(long milliseconds) {
         if(milliseconds<0)throw new IllegalArgumentException("Invalid playback time");
         long seconds=milliseconds/1000, hours=seconds/3600, minutes=seconds/60%60, remaining=seconds%60;

@@ -40,6 +40,11 @@
     "path": "preparation/understanding.md"
   },
   {
+    "id": "preparation.planner",
+    "version": "1.4.0",
+    "path": "preparation/planner.md"
+  },
+  {
     "id": "preparation.video-match",
     "version": "1.0.0",
     "path": "preparation/video-match.md"

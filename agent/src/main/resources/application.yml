@@ -139,8 +139,10 @@ agent:
     tail-projection-enabled: ${AGENT_CONTEXT_TAIL_PROJECTION_ENABLED:true}
   preparation:
     deterministic-routing: ${AGENT_PREPARATION_RULE_ONLY:false}
-    emotion-enabled: ${AGENT_PREPARATION_EMOTION_ENABLED:true}
+    emotion-enabled: ${AGENT_PREPARATION_EMOTION_ENABLED:false}
+    mode: ${AGENT_PREPARATION_MODE:ai-first}
     report-rule-routing: ${AGENT_PREPARATION_REPORT_RULE_ROUTING:true}
+    report-execution-acceleration: ${AGENT_PREPARATION_REPORT_EXECUTION_ACCELERATION:true}
     faq-timeout: 300ms
     understanding-timeout: ${AGENT_PREPARATION_TIMEOUT:8s}
     intent-timeout: ${AGENT_PREPARATION_TIMEOUT:8s}

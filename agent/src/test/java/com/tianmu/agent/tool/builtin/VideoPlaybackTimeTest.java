@@ -40,6 +40,28 @@ class VideoPlaybackTimeTest {
         assertEquals(270000L,((Number)analysis.get("startMs")).longValue());
         assertEquals(300000L,((Number)analysis.get("endMs")).longValue());
     }
+    @Test void screenTextUsesTheFrozenWindowAndDeliversTheAcceptedTextDirectly() {
+        var context = mock(com.tianmu.agent.tool.ToolContext.class);
+        var client = mock(com.tianmu.agent.video.VideoAnalysisService.class);
+        var contract = new com.tianmu.agent.core.AnalysisContract(
+                java.util.Set.of(com.tianmu.agent.core.AnalysisContract.Source.VIDEO), false, 1_000L, 5_000L,
+                false, "", false, true);
+        var facts = new com.tianmu.agent.core.VideoContent.Facts("video-content-v1", 21, "v1", 1_000, 5_000, "摘要",
+                java.util.List.of(new com.tianmu.agent.core.VideoContent.Moment(2_000L, "标题 · 确认可见的菜单")),
+                "", "SAMPLED_FRAMES", java.util.List.of(2_000L), "model", java.time.Instant.now());
+        when(context.analysisContract()).thenReturn(contract);
+        when(context.videoQuery(any())).thenReturn(facts);
+        when(context.registerVideoEvidence(facts)).thenReturn(
+                new com.tianmu.agent.core.AgentTypes.Evidence("ev1", null, null, null, null, facts));
+        var tool = new AnalyzeVideoContentTool(client, new com.fasterxml.jackson.databind.ObjectMapper());
+        var result = tool.execute(new com.tianmu.agent.core.AgentTypes.ToolCall(
+                "analyze_video_content", java.util.Map.of("video_id", 21)), context);
+        verify(context).checkVideoQuery(21, 1_000L, 5_000L);
+        assertTrue(result.terminalAnswer().text().contains("00:01–00:05"));
+        assertTrue(result.terminalAnswer().text().contains("标题 · 确认可见的菜单"));
+        assertEquals(java.util.List.of("ev1"), result.terminalAnswer().evidenceIds());
+    }
+
     @Test void missingBoundsUseFrozenInitialWindowRatherThanEntireVideo() {
         var facts=new com.tianmu.agent.core.VideoContent.Facts("video-content-v1",123,"v1",270000,300000,"板书",
                 java.util.List.of(),"","SAMPLED_FRAMES",java.util.List.of(271250L),"model",java.time.Instant.now());

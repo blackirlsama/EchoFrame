@@ -40,7 +40,8 @@ class ParallelPreparationEntryTest {
         }
     }
     private PreparationPolicy policy() {
-        return new Binder(new MapConfigurationPropertySource(Map.of("agent.preparation.faq-timeout","300ms")))
+        return new Binder(new MapConfigurationPropertySource(Map.of("agent.preparation.faq-timeout","300ms",
+                "agent.preparation.mode","legacy-rules","agent.preparation.emotion-enabled","true")))
                 .bind("agent.preparation",Bindable.of(PreparationPolicy.class)).get();
     }
     @Test void modelFirstEntryRunsAllThreeBranchesOnTheSameSnapshotBeforeAnyLoopTurn() {

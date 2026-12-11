@@ -42,13 +42,15 @@ public class TaskAssembler {
         Map<String, String> loaded = new TreeMap<>();
         skills.names().forEach(name -> loaded.put("skill:" + name, skills.read(name).version()));
         skills.names().forEach(name -> loaded.put("skill-content:" + name, skills.fingerprint(name)));
-        prompts.ids().forEach(id -> loaded.put("prompt:" + id, prompts.get(id).version()));
+        // The opening planner is pinned by the preparation model revision before task assembly.
+        var taskPrompts = prompts.ids().stream().filter(id -> !"preparation.planner".equals(id)).toList();
+        taskPrompts.forEach(id -> loaded.put("prompt:" + id, prompts.get(id).version()));
         tools.all().forEach((name, definition) -> loaded.put("tool:" + name, fingerprint(definition)));
         legacyVersions=Map.copyOf(loaded);
         skills.names().forEach(name->loaded.put("skill-content:"+name,skills.canonicalFingerprint(name)));
         canonicalLegacyVersions=Map.copyOf(loaded);
         loaded.put("manifest:format","2");
-        prompts.ids().forEach(id -> loaded.put("prompt-content:" + id, contentFingerprint(prompts.text(id))));
+        taskPrompts.forEach(id -> loaded.put("prompt-content:" + id, contentFingerprint(prompts.text(id))));
         versions = Map.copyOf(loaded); registrySnapshot = Set.copyOf(tools.all().keySet());
     }
     public PreparedTask assemble(RunState run) {

@@ -8,11 +8,15 @@ import com.tianmu.agent.video.VideoAnalysisService;
 import com.tianmu.agent.video.VisionModelPort;
 import java.time.Instant;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /** Canonical report asset. Narratives come from accepted model topics; all counts and quotes are host-bound. */
 public record FeedbackReportJson(String schemaVersion,String title,String summary,List<TopicView> topics,
         List<TopicView> otherTopics,Map<String,Object> method,String videoSummary,Map<String,Object> scope,Instant dataAsOf,String videoCoverage,List<FeedbackCompression.Representative> unclassifiedExamples,Map<String,Long> daily,FeedbackPlaybackTrend playback,VideoDetails videoDetails,
         List<Keyword> keywords,List<Original> originalSearchPool,List<String> overallSummary) {
+    private static final Pattern CAPTION_TIME_PREFIX = Pattern.compile("^\\d{1,3}:[0-5]\\d(?:\\.\\d+)?\\s*[·：:]?\\s*");
+    private static final Pattern CAPTION_NUMBER = Pattern.compile("[0-9]+(?:[.,][0-9]+)?");
+
     public record Keyword(String word,long records) {}
     public record Original(String text,Source source,Long playbackMs,Long likes,Instant createdAt,String authorNickname,boolean reply) {
         public Original(String text,Source source,Long playbackMs,Long likes,Instant createdAt){
@@ -251,7 +255,11 @@ public record FeedbackReportJson(String schemaVersion,String title,String summar
             long at = frame.atMs();
             if (!sampledTimes.contains(at)) continue;
             String observation = observations.get(at);
-            if (observation == null) continue;
+            if (!hasTextCaption(observation)) continue;
+            String withoutTime = CAPTION_TIME_PREFIX.matcher(observation.strip()).replaceFirst("");
+            // Dense numeric observations need a fresh caption based on the attached frame alone.
+            if (withoutTime.length() > 48 && CAPTION_NUMBER.matcher(withoutTime).results().limit(3).count() == 3)
+                continue;
             String sampled = sampledCaption(observation);
             if (hasTextCaption(sampled)) captions.put(at, sampled);
         }

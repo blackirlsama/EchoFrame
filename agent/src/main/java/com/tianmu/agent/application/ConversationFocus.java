@@ -22,6 +22,22 @@ public final class ConversationFocus {
         }
         return null;
     }
+    /** The selected ID has already passed the host's scope checks. */
+    public static Focus confirmed(UUID runId, String message, String videoId) {
+        String current = message.strip();
+        if (current.length() > 500)
+            current = current.substring(0, Character.isHighSurrogate(current.charAt(479)) ? 479 : 480) + " [已截断，仅供指代]";
+        return new Focus(current, runId, videoId);
+    }
+
+    public static MemoryTypes.View isolateVideoSwitch(MemoryTypes.View memory, RequestContext page, String selected) {
+        var prior = memory.focus();
+        if (selected != null && prior != null && prior.referenceVideoId() != null
+                && !selected.equals(prior.referenceVideoId()))
+            return new MemoryTypes.View(memory.version(), "", List.of(), true, page, null, memory.persistent());
+        return memory.withContext(page, prior);
+    }
+
     public static Focus update(UUID runId, String message, RequestContext page, Focus prior) {
         String current = message.strip();
         String video = page == null ? null : page.videoId();
@@ -29,7 +45,6 @@ public final class ConversationFocus {
         if (explicit.find()) video = explicit.group(1);
         else if(page==null && prior!=null && continuation(current))video=prior.referenceVideoId();
         if (continuation(current) && prior != null && Objects.equals(video, prior.referenceVideoId())) return prior;
-        if (current.length() > 500) current = current.substring(0, Character.isHighSurrogate(current.charAt(479)) ? 479 : 480)+" [已截断，仅供指代]";
-        return new Focus(current, runId, video);
+        return confirmed(runId, current, video);
     }
 }

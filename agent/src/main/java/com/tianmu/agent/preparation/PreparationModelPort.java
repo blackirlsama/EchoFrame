@@ -10,6 +10,10 @@ import java.util.List;
 public interface PreparationModelPort {
     default String revision(){return "preparation-v1";}
     default String revision(String projection){return revision();}
+    default String revision(String projection, boolean aiFirst) { return revision(projection); }
+    default PreparationPlan plan(Input input, List<VideoSearchPort.Candidate> candidates, CallControl control) {
+        throw new com.tianmu.agent.core.AgentException("MODEL_UNAVAILABLE", "Unified preparation is not configured");
+    }
     Intent intent(Input input, CallControl control);
     default IntentRecognition recognizeIntent(Input input, CallControl control) {
         return new IntentRecognition(intent(input,control),null,java.util.List.of(),input.intentCandidates());

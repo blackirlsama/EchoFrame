@@ -37,6 +37,76 @@ public final class PreparationContextResolver {
     public PreparationContextResolver(org.springframework.beans.factory.ObjectProvider<VideoPagePort> pages,org.springframework.beans.factory.ObjectProvider<VideoSearchPort> searches) {
         this(pages.getIfAvailable(),searches.getIfAvailable());
     }
+    public record PlannerContext(MemoryTypes.View memory, Long pageDurationMs, boolean matchingPage,
+                                 VideoSearchPort.Page candidates, boolean filteredCandidates) {}
+
+    public PlannerContext plannerContext(Request input, Long explicitId, Supplier<CallControl> controls, Stages stages) {
+        var page = input.page();
+        Long duration = null;
+        if (page != null) {
+            long id = Long.parseLong(page.videoId());
+            if (!input.owner().readableVideoIds().contains(id))
+                throw new AgentException("FORBIDDEN", "Current page outside scope");
+            if (pages != null) {
+                var metadata = requirePage(id, input.owner(), controls.get());
+                duration = metadata.durationMs();
+                String title = metadata.title() == null ? "" : metadata.title();
+                int end = Math.min(160, title.length());
+                if (end > 0 && Character.isHighSurrogate(title.charAt(end - 1))) end--;
+                Long position = page.playbackMs();
+                page = new RequestContext(page.videoId(), title.substring(0, end),
+                        position != null && position < duration ? position : null, page.sourceVersion());
+            } else page = new RequestContext(page.videoId(), "", page.playbackMs(), page.sourceVersion());
+        }
+        var memory = ConversationFocus.isolateVideoSwitch(input.memory(), page,
+                explicitId == null ? null : explicitId.toString());
+        var prior = memory.focus();
+        if (prior != null && prior.referenceVideoId() != null
+                && input.owner().readableVideoIds().stream().noneMatch(id -> id.toString().equals(prior.referenceVideoId())))
+            memory = new MemoryTypes.View(memory.version(), "", List.of(), true, page, null, memory.persistent());
+        var discovery = VideoDiscovery.request(input.query(), input.businessDate());
+        boolean matchingPage = page != null && (discovery.isEmpty() || discovery.get().startDate() == null
+                && pageMatches(page, discovery.get().query()));
+        var empty = new VideoSearchPort.Page(List.of(), 0, false);
+        if (explicitId != null || matchingPage || searches == null || input.owner().videoIds().isEmpty())
+            return new PlannerContext(memory, duration, matchingPage, empty, false);
+        if (discovery.isPresent()) {
+            var filter = discovery.get();
+            String priorTitle = resolvePriorVideoTitle(input, null, discovery, controls);
+            var result = stages.call("agent.prepare.video_discovery", () ->
+                    VideoDiscovery.searchWithSeriesContext(filter, priorTitle, search -> ownedSearch(input, search, controls.get())));
+            if (!result.items().isEmpty() || result.hasMore())
+                return new PlannerContext(memory, duration, false, result, true);
+        }
+        var recent = stages.call("agent.prepare.recent_videos", () -> ownedSearch(input,
+                new VideoSearchPort.Search("", null, null, 0, 20), controls.get()));
+        return new PlannerContext(memory, duration, false, recent, false);
+    }
+
+    private VideoSearchPort.Page ownedSearch(Request input, VideoSearchPort.Search search, CallControl control) {
+        control.checkpoint();
+        var result = searches.search(search, input.owner(), control);
+        control.checkpoint();
+        var owned = result.items().stream().filter(candidate ->
+                input.owner().videoIds().contains(Long.parseLong(candidate.videoId()))).toList();
+        return new VideoSearchPort.Page(owned, result.nextOffset(), result.hasMore());
+    }
+
+    public Long plannerDuration(long id, AccessScope owner, CallControl control) {
+        return pages == null ? null : requirePage(id, owner, control).durationMs();
+    }
+
+    private VideoPagePort.Page requirePage(long id, AccessScope owner, CallControl control) {
+        control.checkpoint();
+        if (!owner.readableVideoIds().contains(id))
+            throw new AgentException("FORBIDDEN", "Video outside scope");
+        var metadata = pages.page(id, owner);
+        control.checkpoint();
+        if (metadata == null || !Long.toString(id).equals(metadata.videoId()) || metadata.durationMs() < 0)
+            throw new AgentException("BUSINESS_UNAVAILABLE", "Invalid page metadata");
+        return metadata;
+    }
+
     private static boolean pageMatches(RequestContext page,String title){
         String current=page.videoTitle().strip().toLowerCase(Locale.ROOT);
         String requested=title.strip().toLowerCase(Locale.ROOT);
@@ -101,8 +171,7 @@ public final class PreparationContextResolver {
         var memory=input.memory();var prior=memory.focus();
         if(prior==null)prior=ConversationFocus.recover(memory.recent(),page);
         var focus=ConversationFocus.update(input.runId(),input.originalQuery(),page,prior);
-        var projected=memory.focus()!=null && !Objects.equals(memory.focus().referenceVideoId(),focus.referenceVideoId())
-                ?new MemoryTypes.View(memory.version(),"",List.of(),true,page,focus):memory.withContext(page,focus);
+        var projected = ConversationFocus.isolateVideoSwitch(memory, page, focus.referenceVideoId()).withContext(page, focus);
         String query=discovery.isPresent() && page!=null?VideoDiscovery.analysisText(input.query()):input.query();
         boolean lookup=discovery.isPresent() && page==null || historical && !DanmakuTarget.matcher(input.query()).find();
         var specification=lookup?new Specification("resource.lookup",Map.of("selection_required",discovery.isPresent() && page==null && VideoDiscovery.requiresSelection(input.query()),

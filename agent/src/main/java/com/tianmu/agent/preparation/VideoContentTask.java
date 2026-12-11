@@ -34,8 +34,8 @@ public final class VideoContentTask {
     }
     public static boolean requested(String text) {
         if (CreatorInteractionTask.requested(text)) return false;
-        if (audienceFeedbackIntent(text) && !pureVideoInstruction(text)) return false;
         if (videoDespiteAbsentFeedback(text)) return true;
+        if (audienceFeedbackIntent(text) && !pureVideoInstruction(text)) return false;
         if (!text.matches("(?s).*只(?:看|分析|读取|关注)(?:视频(?:内容)?|画面).*")
                 && !text.contains("视频内容报告")
                 && text.matches("(?s).*(?:生成|制作|写|出|做|整理|梳理|给我|来)[^，,。；;！!？?]{0,16}(?:报告|复盘).*")
