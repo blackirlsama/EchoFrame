@@ -23,7 +23,10 @@ public final class EvidenceCompletionRequirement implements CompletionRequiremen
             if(item==null || !item.runId().equals(task.runId()) || !item.owner().equals(task.scope()))throw new AgentException("INVALID_EVIDENCE","Completion evidence is unavailable");
             selected.add(item);
         }
-        AnalysisExecutionPolicy.requireComplete(task.specification(),selected);
+        if (proposal.reason() == StopReason.TOOL_DELIVERY
+                && FeedbackMaterialEvidence.empty(task, input.exchanges(), input.registeredArtifacts(), input.evidence())
+                        .filter(item -> FeedbackMaterialEvidence.matches(task,answer,item,input.evidence())).isPresent()) return;
+        AnalysisExecutionPolicy.requireComplete(task.specification(),selected,input.exchanges(),input.registeredArtifacts());
         AnalysisExecutionPolicy.requireTopicsRead(task.specification(),selected,input.exchanges());
     }
     public static void requireGroupedReferences(Answer answer,List<ToolExchange> exchanges){

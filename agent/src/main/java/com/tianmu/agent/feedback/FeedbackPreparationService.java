@@ -1,5 +1,6 @@
 package com.tianmu.agent.feedback;
 
+import com.tianmu.agent.application.FeedbackTaskPolicy;
 import com.tianmu.agent.core.*;
 import com.tianmu.agent.core.AgentTypes.AccessScope;
 import com.tianmu.agent.core.FeedbackAnalysis.*;
@@ -16,6 +17,7 @@ public final class FeedbackPreparationService {
     private final FeedbackAnalysisService analysis;private final FeedbackPreparationStore store;private final FeedbackObjects objects;
     private final SharedFeedbackSnapshot snapshots;private final FeedbackPlanner planner;private final FeedbackClusters clusters;
     @org.springframework.beans.factory.annotation.Autowired(required=false) private com.tianmu.agent.query.VideoPagePort videoPages;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) private com.tianmu.agent.video.VideoAnalysisService videoAnalysis;
     private FeedbackCompression compression;
     private FeedbackRerankPreparation rerank;
     private boolean rerankEnabled;
@@ -44,19 +46,82 @@ public final class FeedbackPreparationService {
     public FeedbackReportJson reportJson(UUID id,AccessScope owner,CallControl control){
         var job=analysis.owned(id,owner);if(job.phase()!=Phase.READY)throw new AgentException("ANALYSIS_NOT_READY","Report analysis not ready");
         if(!FeedbackCompression.representativeVersion(job.request().rulesVersion()))throw new AgentException("RESULT_NOT_FOUND","Structured representative report unavailable");
+        var asset=analysis.asset(id,owner,job.request());
+        var material=materials(id,owner,control);
+        if(material.eligibleCounts().total()==0)return analysis.compressedReport(asset,material);
         store.request(id,Step.REPORT_JSON);var existing=store.get(id,Step.REPORT_JSON);
         if(existing.state().equals("COMPLETE"))return objects.get(existing.result(),FeedbackReportJson.class);
         var claim=store.claim(id,Step.REPORT_JSON,Instant.now(),Duration.ofSeconds(governance.preparationLeaseSeconds()));
         if(claim==null)throw new AgentException("STORAGE_UNAVAILABLE","Report JSON persistence is in progress");
-        try{var asset=analysis.asset(id,owner,job.request());var value=analysis.compressedReport(asset,materials(id,owner,control));
+        try{var value=analysis.compressedReport(asset,material);
+            if(value.eligibleCount()>=10 && value.topics().isEmpty()){
+                store.release(claim);
+                return value;
+            }
+            if(material.stats()==null){
+                var daily=new TreeMap<String,Long>();
+                var positions=new HashMap<Long,Long>();
+                long[] missing={0};
+                readOriginals(id,owner,control,row->{
+                    if(row.createdAt()!=null)daily.merge(row.createdAt().atZone(DanmakuTypes.ZONE).toLocalDate().toString(),1L,Long::sum);
+                    if(row.source()==Source.DANMAKU){
+                        if(row.playbackMs()==null)missing[0]++;
+                        else positions.merge(row.playbackMs(),1L,Long::sum);
+                    }
+                });
+                var playback=asset.request().sources().contains(Source.DANMAKU)
+                        ?FeedbackPlaybackTrend.buildCounts(asset,positions,missing[0],material.rawCounts().danmaku()):null;
+                value=value.withFullStatistics(daily,playback);
+            }
             if(videoPages!=null){var page=videoPages.reportPage(job.request().query().videoId(),owner);
                 if(page!=null){if(!Long.toString(job.request().query().videoId()).equals(page.videoId()))throw new AgentException("INVALID_EVIDENCE","Video metadata identity mismatch");
-                    value=value.withVideoMetadata(page.title(),page.coverDataUrl());}}
+                    value=value.withVideoMetadata(page.title(),page.durationMs(),page.creatorNickname());}}
+            value=value.attachVideoPictures(videoAnalysis,asset.video(),owner,control);
             control.checkpoint();analysis.owned(id,owner);
             if(!store.complete(claim,objects.put(id,value,control)))throw new AgentException("STORAGE_UNAVAILABLE","Report JSON acceptance failed");return value;
         }catch(RuntimeException failure){store.release(claim);throw failure;}
     }
     public FeedbackReportJson storedReportJson(UUID id,AccessScope owner){var job=analysis.owned(id,owner);if(job.phase()!=Phase.READY || !FeedbackCompression.representativeVersion(job.request().rulesVersion()))throw new AgentException("RESULT_NOT_FOUND","Structured representative report unavailable");var work=store.get(id,Step.REPORT_JSON);if(work==null || !work.state().equals("COMPLETE"))throw new AgentException("RESULT_NOT_FOUND","Report JSON not saved");return objects.get(work.result(),FeedbackReportJson.class);}
+
+    public byte[] reportHtml(UUID id, AccessScope owner, CallControl control, FeedbackReportJson report) {
+        return FeedbackReportHtml.renderSnapshot(report, consumer -> readOriginalUnits(id, owner, control, consumer));
+    }
+
+    /** The full original pool remains available through the authorized structured endpoint. */
+    public FeedbackReportJson creatorReportJson(UUID id,AccessScope owner){
+        var report=storedReportJson(id,owner);
+        var control=new CallControl(Instant.now().plusSeconds(governance.preparationLeaseSeconds()),new CancellationToken());
+        var pool=new ArrayList<FeedbackReportJson.Original>();
+        readOriginals(id,owner,control,pool::add);
+        return report.forCreator(pool);
+    }
+
+    public FeedbackAnalysisService.HistoricalQuotes historicalQuotes(UUID id, AccessScope owner,
+            String query, int offset, int limit, CallControl control) {
+        return analysis.historicalQuotes(query,offset,limit,sink->readOriginalUnits(id,owner,control,sink));
+    }
+
+    private void readOriginals(UUID id, AccessScope owner, CallControl control,
+                               java.util.function.Consumer<FeedbackReportJson.Original> original) {
+        readOriginalUnits(id,owner,control,unit->original.accept(FeedbackReportSearch.original(unit)));
+    }
+
+    private void readOriginalUnits(UUID id,AccessScope owner,CallControl control,java.util.function.Consumer<Unit> original) {
+        var job=analysis.owned(id,owner);
+        var work=store.get(id,Step.SNAPSHOT);
+        if(work==null || !work.state().equals("COMPLETE"))throw new AgentException("RESULT_NOT_FOUND","Report source snapshot missing");
+        for(var source:Source.values()){
+            if(!job.request().sources().contains(source))continue;
+            snapshots.read(work.result(),job.runId(),owner,job.request(),source,control,chunk->chunk.forEach(original));
+        }
+        analysis.owned(id,owner);
+    }
+
+    private Blob sourcePart(UUID id,Source source){
+        var work=store.get(id,Step.valueOf(source.name()));
+        if(work==null || !work.state().equals("COMPLETE"))throw new AgentException("RESULT_NOT_FOUND","Report source preparation missing");
+        return work.result();
+    }
     public FeedbackJobStore.Job requestMaterials(UUID run,AccessScope owner,Request request,Instant deadline){
         if(!compressionEnabled() || !FeedbackCompression.representativeVersion(request.rulesVersion()))throw new AgentException("COMPRESSION_DISABLED","Representative pipeline is not enabled");
         var job=analysis.forRun(run);if(job!=null){job=analysis.owned(job.id(),owner);if(!job.request().equals(request))throw new AgentException("TASK_CONSTRAINT_VIOLATION","Material request changed");analysis.verifyProtocol(job);}else job=analysis.submit(run,owner,request,null,deadline);
@@ -68,17 +133,100 @@ public final class FeedbackPreparationService {
     public Optional<String> materialTrigger(UUID job,String traceId){var work=store.get(job,Step.SNAPSHOT);var trigger=work==null?null:work.triggeredBy();return trigger!=null && trigger.traceId().equals(traceId)?Optional.of(trigger.spanId()):Optional.empty();}
     public FeedbackPreparationStore.Work preparationWork(UUID job,Step step){return store.get(job,step);}
     public boolean materialsReady(UUID id){var w=store.get(id,Step.MATERIALS);return w!=null && w.state().equals("COMPLETE");}
+    public record Screening(UUID jobId, String snapshotHash, Counts raw, long eligible) {}
+
+    public Screening screenBeforeVision(UUID run, AccessScope owner, Request request, CallControl control) {
+        FeedbackJobStore.Job job;
+        if (FeedbackCompression.representativeVersion(request.rulesVersion())) {
+            job = requestMaterials(run,owner,request,control.deadline());
+            // These are the same source parts consumed by the materials worker. Do not wait for ranking or writing.
+            var id=job.id();
+            awaitScreening(job,control,() -> request.sources().stream().allMatch(source -> completed(id,Step.valueOf(source.name()))));
+        } else {
+            job = analysis.forRun(run);
+            if (job == null) job = analysis.submitPipelineScreening(run,owner,request,control.deadline());
+            if (!request.equals(job.request())) throw new AgentException("TASK_CONSTRAINT_VIOLATION","Material request changed");
+            store.request(job.id(),Step.SNAPSHOT,FeedbackPreparationStore.Reference.current());
+            var id=job.id();
+            awaitScreening(job,control,() -> completed(id,Step.SNAPSHOT) || advance(id,Step.SNAPSHOT,control.cancellation()));
+        }
+        return screening(job,owner,control);
+    }
+
+    private boolean completed(UUID id, Step step) {
+        var work = store.get(id,step);
+        return work != null && "COMPLETE".equals(work.state());
+    }
+
+    private void awaitScreening(FeedbackJobStore.Job job, CallControl control, java.util.function.BooleanSupplier ready) {
+        while (true) {
+            control.checkpoint();
+            var current = analysis.forJob(job.id());
+            if (current.phase() == Phase.FAILED) throw new AgentException(current.errorCode(),"Feedback export or screening failed");
+            if (current.phase() == Phase.WAITING_AUTH) throw new AgentException("AUTH_CONTEXT_EXPIRED","Feedback authorization expired");
+            if (current.phase() == Phase.CANCELLED) throw new AgentException("CANCELLED","Feedback screening cancelled");
+            if (!Instant.now().isBefore(control.deadline()) || !Instant.now().isBefore(job.deadline()))
+                throw new AgentException("DEADLINE_EXCEEDED","Feedback screening did not finish in time");
+            if (ready.getAsBoolean()) return;
+            try { Thread.sleep(25); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new AgentException("CANCELLED","Feedback screening interrupted"); }
+        }
+    }
+
+    private Screening screening(FeedbackJobStore.Job job, AccessScope owner, CallControl control) {
+        var manifest = store.get(job.id(),Step.SNAPSHOT);
+        if (manifest == null || !"COMPLETE".equals(manifest.state()))
+            throw new AgentException("ANALYSIS_NOT_READY","Feedback export is not complete");
+        var shared = snapshots.resolve(manifest.result(),job.runId(),owner,job.request(),control);
+        long eligible = 0;
+        for (var source : job.request().sources()) {
+            if (FeedbackCompression.representativeVersion(job.request().rulesVersion())) {
+                eligible += loadPart(sourcePart(job.id(),source)).eligible().size();
+            } else {
+                long[] count = {0};
+                snapshots.read(manifest.result(),job.runId(),owner,job.request(),source,control,rows -> {
+                    for (var row : rows) if (analysis.eligibleForReport(row)) count[0]++;
+                });
+                eligible += count[0];
+            }
+        }
+        return new Screening(job.id(),manifest.result().sha256(),shared.counts(),eligible);
+    }
     public FeedbackCompression.Material materials(UUID id,AccessScope owner,CallControl control){
         var job=analysis.owned(id,owner);var w=store.get(id,Step.MATERIALS);if(w==null || !w.state().equals("COMPLETE"))throw new AgentException("ANALYSIS_NOT_READY","Representative materials are not ready");
         var result=objects.get(w.result(),FeedbackCompression.Material.class);
         if(!job.request().rulesVersion().equals(result.version()) || !compression.materialRevision(result.version()).equals(result.protocolRevision()))throw new AgentException("RESOURCE_VERSION_MISMATCH","Material policy changed");
         snapshots.resolve(result.manifest(),job.runId(),owner,job.request(),control);return result;
     }
+    public Screening verifyEmptyMaterials(UUID runId, AccessScope owner, com.tianmu.agent.core.TaskTypes.Specification task,
+                                     Object jobId, Object snapshotHash, CallControl control) {
+        var job = analysis.forRun(runId);
+        if (job == null || !job.id().toString().equals(jobId) || !runId.equals(job.runId()))
+            throw new AgentException("INVALID_EVIDENCE", "Empty feedback must belong to the current analysis");
+        FeedbackTaskPolicy.require(task, job.request());
+        var material = materials(job.id(), owner, control);
+        if (material.eligibleCounts().total() != 0 || !material.manifest().sha256().equals(snapshotHash))
+            throw new AgentException("INVALID_EVIDENCE", "Empty feedback differs from the authorized snapshot");
+        return new Screening(job.id(),material.manifest().sha256(),material.rawCounts(),0);
+    }
+    public Screening verifyEmptyScreening(UUID runId, AccessScope owner, com.tianmu.agent.core.TaskTypes.Specification task, Object jobId, CallControl control) {
+        var job = analysis.forRun(runId);
+        if (job == null || !job.id().toString().equals(jobId)) throw new AgentException("INVALID_EVIDENCE","Missing current screening job");
+        FeedbackTaskPolicy.require(task,job.request());
+        var screened = screening(analysis.owned(job.id(),owner),owner,control);
+        if (screened.eligible()!=0) throw new AgentException("INVALID_EVIDENCE","Screening still has audience feedback");
+        return screened;
+    }
     public FeedbackJobStore.Job startCompressedReport(UUID id,AccessScope owner,VideoContent.Facts video,CallControl control){
-        var job=analysis.owned(id,owner);var material=materials(id,owner,control);
-        if(job.request().grounding()==Grounding.VIDEO_GROUNDED && (video==null || video.videoId()!=job.request().query().videoId()
-                || job.request().videoStartMs()!=null && (video.startMs()!=job.request().videoStartMs() || video.endMs()!=job.request().videoEndMs())))throw new AgentException("INVALID_EVIDENCE","Matching video evidence is required");
-        if(job.request().grounding()==Grounding.FEEDBACK_ONLY && video!=null)throw new AgentException("TASK_CONSTRAINT_VIOLATION","Video not selected");
+        return startCompressedReport(id,owner,video,null,control);
+    }
+    public FeedbackJobStore.Job startCompressedReport(UUID id,AccessScope owner,VideoContent.Facts video,
+                                                       VisionFallbackReason fallback,CallControl control){
+        var job=analysis.owned(id,owner);
+        if (fallback == null) FeedbackAnalysisService.requireVideo(job.request(),video);
+        else if (job.request().grounding() != Grounding.VIDEO_GROUNDED || video != null)
+            throw new AgentException("INVALID_EVIDENCE","Invalid vision fallback");
+        var material=materials(id,owner,control);
         if(job.snapshot()==null){
             var chunks=new ArrayList<Blob>();var assigned=new HashSet<String>();material.clusters().forEach(cluster->assigned.addAll(cluster.members()));
             var people=new HashSet<String>();long[] counts={0,0};
@@ -90,9 +238,13 @@ public final class FeedbackPreparationService {
             }
             var shared=snapshots.resolve(material.manifest(),job.runId(),owner,job.request(),control);
             if(counts[0]+counts[1]+material.unclassified().size()!=material.eligibleCounts().total())throw new AgentException("STORAGE_CORRUPT","Bucket and unclassified counts do not reconcile");
-            analysis.initializeCompressed(job,new Snapshot("feedback-snapshot-v1",shared.dataAsOf(),new Counts(counts[0],counts[1],0,0,people.size()),chunks,store.get(id,Step.MATERIALS).result().sha256()),video,material.inputs().stream().map(input->objects.put(id,input)).toList());
-        }else if(!Objects.equals(video,job.video()))throw new AgentException("INVALID_EVIDENCE","Report video changed");
-        return analysis.forJob(id);
+            analysis.initializeCompressed(job,new Snapshot("feedback-snapshot-v1",shared.dataAsOf(),new Counts(counts[0],counts[1],0,0,people.size()),chunks,store.get(id,Step.MATERIALS).result().sha256(),fallback),video,material.inputs().stream().map(input->objects.put(id,input)).toList());
+        }
+        var initialized=analysis.forJob(id);
+        if (initialized.snapshot() == null || !Objects.equals(video,initialized.video())
+                || fallback != initialized.snapshot().videoFallbackReason())
+            throw new AgentException("INVALID_EVIDENCE","Report video or its fallback changed");
+        return initialized;
     }
     public FeedbackPreparationService(FeedbackAnalysisService analysis,FeedbackPreparationStore store,FeedbackObjects objects,FeedbackPolicy policy,FeedbackClusters clusters) { this(analysis, store, objects, policy, clusters, com.tianmu.agent.feedback.FeedbackRuntimeProperties.defaults()); }
     @org.springframework.beans.factory.annotation.Autowired
@@ -101,7 +253,13 @@ public final class FeedbackPreparationService {
     }
     public FeedbackJobStore.Job request(UUID run,AccessScope owner,Request request,VideoContent.Facts video,Instant deadline,Source source){
         if(!VERSION.equals(request.rulesVersion()) || !request.sources().contains(source))throw new AgentException("TASK_CONSTRAINT_VIOLATION","Source outside frozen pipeline");
-        var job=analysis.submit(run,owner,request,video,deadline);store.request(job.id(),Step.SNAPSHOT);store.request(job.id(),Step.valueOf(source.name()));return job;
+        var job=analysis.forRun(run);
+        if (job != null && job.video() == null && video != null) {
+            job=analysis.owned(job.id(),owner);
+            if(!job.request().equals(request) || !completed(job.id(),Step.SNAPSHOT))throw new AgentException("TASK_CONSTRAINT_VIOLATION","Source outside screened export");
+            FeedbackAnalysisService.requireVideo(request,video);
+        } else job=analysis.submit(run,owner,request,video,deadline);
+        store.request(job.id(),Step.SNAPSHOT);store.request(job.id(),Step.valueOf(source.name()));return job;
     }
     public boolean ready(UUID job,Source source){var w=store.get(job,Step.valueOf(source.name()));return w!=null && w.state().equals("COMPLETE");}
     public List<Step> pending(UUID job){
@@ -144,18 +302,40 @@ public final class FeedbackPreparationService {
                 for(var source:job.request().sources()){var w=store.get(id,Step.valueOf(source.name()));if(w==null || !w.state().equals("COMPLETE"))throw new AgentException("ANALYSIS_NOT_READY","Source preparation incomplete");parts.add(loadPart(w.result()));}
                 var shared=snapshots.resolve(manifest.result(),job.runId(),job.owner(),job.request(),control);
                 FeedbackCompressionProperties settings=compression.policy();
-                var direct=FeedbackCompression.RERANK_VERSION.equals(job.request().rulesVersion())
+                boolean reranked=FeedbackCompression.RERANK_VERSION.equals(job.request().rulesVersion());
+                var discussionJson=new com.fasterxml.jackson.databind.ObjectMapper();
+                var activity=new HashMap<String,FeedbackDiscussionMaterials.Activity>();
+                var keywords=FeedbackReportKeywords.count(consume->{
+                    for(var source:job.request().sources())snapshots.read(manifest.result(),job.runId(),job.owner(),job.request(),source,control,chunk->{
+                        for(var row:chunk){
+                            consume.accept(row.text());
+                            if(reranked && source==Source.COMMENT)FeedbackDiscussionMaterials.countActivity(row,activity,discussionJson);
+                        }
+                    });
+                },control);
+                var direct=reranked
                         ?compression.directMaterial(manifest.result(),shared.counts(),parts,control):null;
-                var material=direct!=null?boundedMaterial(objects,direct):FeedbackCompression.RERANK_VERSION.equals(job.request().rulesVersion())
-                        ?rerank.select(claim,control,()->compression.planRerank(job.owner(),job.request(),manifest.result(),shared.counts(),parts,control,()->store.reserveEmbedding(id,settings.embeddingCalls())),
+                var material=direct!=null?boundedMaterial(objects,direct):reranked
+                        ?rerank.select(claim,control,()->compression.planRerank(job.owner(),job.request(),manifest.result(),shared.counts(),parts,control,()->store.reserveEmbedding(id,settings.embeddingCalls()),activity),
                                 ()->analysis.owned(id,job.owner()),job)
                         :boundedMaterial(objects,compression.compress(id,job.owner(),job.request(),manifest.result(),shared.counts(),parts,control,()->store.reserveEmbedding(id,settings.embeddingCalls())));
-                if(FeedbackCompression.RERANK_VERSION.equals(job.request().rulesVersion())){
-                    material=FeedbackDiscussionMaterials.attach(material,parts,new com.fasterxml.jackson.databind.ObjectMapper());
-                    material=new FeedbackCompression.Material(material.version(),material.policy(),material.protocolRevision(),material.manifest(),material.rawCounts(),material.eligibleCounts(),material.excluded(),material.exactExpressions(),material.clusters(),material.inputs(),material.representativeCount(),objects.bytes(material.inputs().stream().flatMap(i->i.groups().stream()).map(FeedbackRerankConfirmation::modelEvidence).toList()),material.unclassified(),material.unclassifiedExamples(),material.bucketMetric(),material.stats());
+                if(reranked){
+                    if(!job.request().reportFocus().isBlank()){
+                        material=FeedbackFocusRecall.augment(material,parts,job.request().reportFocus(),compression,objects);
+                    }
+                    material=FeedbackDiscussionMaterials.attach(material,parts,discussionJson);
+                    var projected=FeedbackRerankConfirmation.confirmationEvidence(material.inputs().stream().flatMap(i->i.groups().stream()).toList());
+                    material=new FeedbackCompression.Material(material.version(),material.policy(),material.protocolRevision(),material.manifest(),material.rawCounts(),material.eligibleCounts(),material.excluded(),material.exactExpressions(),material.clusters(),material.inputs(),material.representativeCount(),objects.bytes(projected),material.unclassified(),material.unclassifiedExamples(),material.bucketMetric(),material.stats());
+                } else if(!job.request().reportFocus().isBlank()){
+                    material=FeedbackFocusRecall.attachFocus(material,job.request().reportFocus());
                 }
-                result=objects.put(id,boundedMaterial(objects,material),control);
-                com.tianmu.agent.harness.trace.TraceAttributes.apply(io.opentelemetry.api.trace.Span.current(),Map.of("analysis.raw_records",shared.counts().total(),"analysis.filtered_records",material.excluded().size(),"analysis.exact_expressions",material.exactExpressions(),"analysis.clusters",material.clusters().size(),"analysis.representatives",material.representativeCount(),"analysis.representative_bytes",material.modelBytes(),"analysis.unclassified_records",material.unclassified().size()));
+                result=objects.put(id,boundedMaterial(objects,material.withKeywords(keywords)),control);
+                var trace=new HashMap<String,Object>();
+                material.screeningLedger().forEach((key,value)->trace.put("analysis."+key,value));
+                trace.putAll(Map.of("analysis.filtered_records",material.excluded().size(),"analysis.exact_expressions",material.exactExpressions(),
+                        "analysis.clusters",material.clusterCount(),"analysis.representatives",material.representativeCount(),
+                        "analysis.representative_bytes",material.modelBytes(),"analysis.unclassified_records",material.unclassified().size()));
+                com.tianmu.agent.harness.trace.TraceAttributes.apply(io.opentelemetry.api.trace.Span.current(),trace);
             }
             else {
                 var manifest=store.get(id,Step.SNAPSHOT);if(manifest==null || !manifest.state().equals("COMPLETE"))throw new AgentException("ANALYSIS_NOT_READY","Shared snapshot is not ready");
@@ -190,6 +370,9 @@ public final class FeedbackPreparationService {
         }catch(RuntimeException failure){analysis.preparationFailed(id,"PREPARATION_FAILED");settle(id);throw new AgentException("PREPARATION_FAILED","Source preparation failed");}
     }
     public FeedbackJobStore.Job startReport(UUID id,AccessScope owner,CallControl control){
+        return startReport(id,owner,analysis.owned(id,owner).video(),control);
+    }
+    public FeedbackJobStore.Job startReport(UUID id,AccessScope owner,VideoContent.Facts video,CallControl control){
         var job=analysis.owned(id,owner);
         if(!VERSION.equals(job.request().rulesVersion()))throw new AgentException("TASK_CONSTRAINT_VIOLATION","Expected source preparation job");
         var inputs=new ArrayList<Blob>();var chunks=new ArrayList<Blob>();Blob manifest=null;
@@ -198,7 +381,8 @@ public final class FeedbackPreparationService {
             manifest=part.manifest();inputs.addAll(part.plan().inputs());chunks.addAll(part.plan().snapshot().chunks());
         }
         var shared=snapshots.resolve(manifest,job.runId(),owner,job.request(),control);
-        if(job.snapshot()==null)analysis.initializePrepared(job,new Snapshot("feedback-snapshot-v1",shared.dataAsOf(),shared.counts(),chunks,manifest.sha256()),inputs);
+        if(job.snapshot()==null)analysis.initializePrepared(job,new Snapshot("feedback-snapshot-v1",shared.dataAsOf(),shared.counts(),chunks,manifest.sha256()),video,inputs);
+        else if (!Objects.equals(job.video(),video)) throw new AgentException("INVALID_EVIDENCE","Report video changed");
         return analysis.forJob(id);
     }
 }

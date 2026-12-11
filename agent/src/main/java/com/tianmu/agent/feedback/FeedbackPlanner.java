@@ -5,25 +5,56 @@ import com.tianmu.agent.core.FeedbackAnalysis.*;
 import com.tianmu.agent.feedback.FeedbackModels.*;
 import java.nio.charset.StandardCharsets;
 import java.security.*;
+import java.time.Instant;
 import java.util.*;
 
 /** Streaming bounded materialization. Exact grouping never discards members, authorship or reply context. */
 public final class FeedbackPlanner {
+    private static final com.fasterxml.jackson.databind.ObjectMapper JSON=new com.fasterxml.jackson.databind.ObjectMapper();
     public record Planned(Snapshot snapshot,List<Blob> inputs) { public Planned {inputs=List.copyOf(inputs);} }
     private record Key(Source source,String text,String context,boolean author,Long at) {}
     private final FeedbackObjects objects;
     private final FeedbackPolicy policy;
     public FeedbackPlanner(FeedbackObjects objects,FeedbackPolicy policy){this.objects=objects;this.policy=policy;}
+    static final int QUICK_CHAT_MAX_GROUPS = 320;
+    public static AgentException topicLimitExceeded(List<Proposal> previousTopics, int maxTopics) {
+        return new FeedbackCorrectionException(
+                new Correction(previousTopics == null ? List.of() : previousTopics, List.of(), List.of(), List.of(), "TOPIC_LIMIT_EXCEEDED"),
+                "Correct TOPIC_LIMIT_EXCEEDED (max_topics=" + maxTopics + ") and resubmit the complete bounded result");
+    }
     public Collector collector(UUID job,Request request){return new Collector(job,request);}
     public Collector collector(UUID job,Request request,Map<String,String> candidates){var collector=new Collector(job,request);collector.candidates=Map.copyOf(candidates);return collector;}
     public final class Collector {
-        private final UUID job; private final Request request;
+        private final UUID job; private final Request request; private final boolean quickChat;
         private Map<String,String> candidates=Map.of();
         private final List<Blob> chunks=new ArrayList<>(),inputs=new ArrayList<>();
         private final List<Unit> chunk=new ArrayList<>();private final LinkedHashMap<Key,List<Unit>> batch=new LinkedHashMap<>();
+        private final LinkedHashMap<Key,QuickGroup> quickGroups=new LinkedHashMap<>();
         private final Set<String> ids=new HashSet<>(),people=new HashSet<>();private final MessageDigest digest;
         private long bytes,comments,danmaku,authorComments,authorDanmaku;private int chunkBytes,batchBytes,sequence,batchRecords;
-        Collector(UUID job,Request request){this.job=job;this.request=request;try{digest=MessageDigest.getInstance("SHA-256");}catch(Exception e){throw new IllegalStateException(e);}}
+        Collector(UUID job,Request request){this.job=job;this.request=request;this.quickChat=FeedbackCompression.quickChatVersion(request.rulesVersion());try{digest=MessageDigest.getInstance("SHA-256");}catch(Exception e){throw new IllegalStateException(e);}}
+        private final class QuickGroup {
+            final Key key; final int visibleBytes; final List<String> originalIds=new ArrayList<>();
+            long messages,authorMessages; Long likes; Instant firstCreated,lastCreated; final int ordinal;
+            QuickGroup(Key key,int visibleBytes,int ordinal){this.key=key;this.visibleBytes=visibleBytes;this.ordinal=ordinal;}
+            void add(Unit row){
+                originalIds.add(row.id());messages++;
+                if(row.author())authorMessages++;
+                if(row.likeCount()!=null && (likes==null || row.likeCount()>likes))likes=row.likeCount();
+                if(row.createdAt()!=null){
+                    if(firstCreated==null || row.createdAt().isBefore(firstCreated))firstCreated=row.createdAt();
+                    if(lastCreated==null || row.createdAt().isAfter(lastCreated))lastCreated=row.createdAt();
+                }
+            }
+            Group group(String id){
+                return new Group(id,key.source(),key.text(),key.context(),key.author(),key.at(),
+                        messages,originalIds,candidates.get(originalIds.get(0)),likes);
+            }
+            long likesOrMin(){return likes==null?-1:likes;}
+            long playbackOrMax(){return key.at()==null?Long.MAX_VALUE:key.at();}
+            long createdOrMax(){return firstCreated==null?Long.MAX_VALUE:firstCreated.toEpochMilli();}
+            int textLength(){return key.text().codePointCount(0,key.text().length());}
+        }
         public void accept(List<Unit> rows) {
             for(Unit row:rows) {
                 if(!request.sources().contains(row.source()) || !ids.add(row.id()))throw new AgentException("INVALID_EVIDENCE","Unselected or duplicate snapshot member");
@@ -34,24 +65,122 @@ public final class FeedbackPlanner {
                 if(chunkBytes+size>524288 && !chunk.isEmpty())flushChunk();chunk.add(row);chunkBytes+=size;
                 if(row.source()==Source.COMMENT){comments++;if(row.author())authorComments++;}else{danmaku++;if(row.author())authorDanmaku++;}
                 if(!row.author() && row.userId()!=null)people.add(row.userId());
-                var key=new Key(row.source(),row.text(),row.replyContext(),row.author(),row.playbackMs());
-                int visible=objects.bytes(Map.of("text",row.text(),"reply_context",row.replyContext(),"source",row.source(),"author",row.author()));
+                String modelText=quickChat?quickText(row.text()):row.text();
+                String modelContext=quickChat?quickContext(row.replyContext()):row.replyContext();
+                Long modelAt=quickChat && row.source()==Source.DANMAKU && row.playbackMs()!=null?Long.valueOf((row.playbackMs()/15_000L)*15_000L):row.playbackMs();
+                var key=new Key(row.source(),modelText,modelContext,row.author(),modelAt);
+                int visible=objects.bytes(Map.of("text",modelText,"reply_context",modelContext,"source",row.source(),"author",row.author()));
                 if(visible>policy.batchBytes())throw new AgentException("FEEDBACK_UNIT_TOO_LARGE","A feedback item and its reply context exceed the bounded batch size");
-                if((!batch.containsKey(key) && (batch.size()>=policy.batchGroups() || batchBytes+visible>policy.batchBytes())) || batchRecords>=1000)flushBatch();
+                if(quickChat){
+                    var group=quickGroups.get(key);
+                    if(group==null)quickGroups.put(key,group=new QuickGroup(key,visible,quickGroups.size()));
+                    group.add(row);
+                    continue;
+                }
+                int maxBatchRecords=1000;
+                if((!batch.containsKey(key) && (batch.size()>=policy.batchGroups() || batchBytes+visible>policy.batchBytes())) || batchRecords>=maxBatchRecords)flushBatch();
                 if(!batch.containsKey(key))batchBytes+=visible;batch.computeIfAbsent(key,k->new ArrayList<>()).add(row);batchRecords++;
             }
+        }
+        private void flushQuickGroups(){
+            var groups=new ArrayList<QuickGroup>(quickGroups.values());
+            if(groups.size()>QUICK_CHAT_MAX_GROUPS)groups=new ArrayList<>(selectQuickGroups(groups));
+            var packed=new ArrayList<Group>();int bytes=0;
+            for(var source:groups){
+                if(!packed.isEmpty() && (packed.size()>=policy.batchGroups() || bytes+source.visibleBytes>policy.batchBytes())){
+                    inputs.add(objects.put(job,new Input(WorkKind.CLASSIFY,List.copyOf(packed),List.of(),null)));
+                    packed.clear();bytes=0;
+                }
+                packed.add(source.group("G"+(++sequence)));bytes+=source.visibleBytes;
+            }
+            if(!packed.isEmpty())inputs.add(objects.put(job,new Input(WorkKind.CLASSIFY,List.copyOf(packed),List.of(),null)));
+        }
+        /**
+         * Deterministic priority sample for very large quick-chat sets: author replies (capped),
+         * top-liked comments (~50%), high-frequency and playback-uniform danmaku (~25%), then
+         * substantive long comments and publication-time stratified comments fill the rest.
+         */
+        private List<QuickGroup> selectQuickGroups(List<QuickGroup> all){
+            var picked=new LinkedHashSet<QuickGroup>();
+            all.stream().filter(g->g.key.author()).sorted(Comparator.comparingLong((QuickGroup g)->g.likesOrMin()).reversed()
+                    .thenComparingInt(g->g.ordinal)).limit(48).forEach(picked::add);
+            var comments = all.stream().filter(g -> g.key.source() == Source.COMMENT).toList();
+            comments.stream().filter(g->!g.key.author()).sorted(Comparator.comparingLong((QuickGroup g)->g.likesOrMin()).reversed()
+                    .thenComparing(Comparator.comparingLong((QuickGroup g)->g.messages).reversed())
+                    .thenComparingInt(g->g.ordinal)).limit(Math.max(0,160-picked.size())).forEach(picked::add);
+            var danmaku=all.stream().filter(g->g.key.source()==Source.DANMAKU).toList();
+            if(!danmaku.isEmpty()){
+                int beforeDanmaku = picked.size();
+                danmaku.stream().sorted(Comparator.comparingLong((QuickGroup g)->g.messages).reversed()
+                        .thenComparingInt(g->g.ordinal)).limit(40).forEach(picked::add);
+                int danmakuLeft = Math.max(0, 80 - (picked.size() - beforeDanmaku));
+                var unpickedDanmaku = danmaku.stream().filter(g -> !picked.contains(g)).toList();
+                uniform(unpickedDanmaku, danmakuLeft, QuickGroup::playbackOrMax).forEach(picked::add);
+            }
+            int afterDanmakuLeft = Math.max(0, QUICK_CHAT_MAX_GROUPS - picked.size());
+            int longCommentQuota = afterDanmakuLeft / 2;
+            comments.stream().filter(g -> g.textLength() >= 12 && !picked.contains(g))
+                    .sorted(Comparator.comparingInt(QuickGroup::textLength).reversed().thenComparingInt(g -> g.ordinal))
+                    .limit(longCommentQuota).forEach(picked::add);
+            int timeQuota = Math.max(0, QUICK_CHAT_MAX_GROUPS - picked.size());
+            var unpickedComments = comments.stream().filter(g -> !picked.contains(g)).toList();
+            uniform(unpickedComments, timeQuota, QuickGroup::createdOrMax).forEach(picked::add);
+            all.stream().sorted(Comparator.comparingLong((QuickGroup g)->g.likesOrMin()).reversed()
+                    .thenComparing(Comparator.comparingLong((QuickGroup g)->g.messages).reversed())
+                    .thenComparingInt(g->g.ordinal)).forEach(g->{if(picked.size()<QUICK_CHAT_MAX_GROUPS)picked.add(g);});
+            return picked.stream().limit(QUICK_CHAT_MAX_GROUPS).toList();
+        }
+        private List<QuickGroup> uniform(List<QuickGroup> source,int quota,java.util.function.ToLongFunction<QuickGroup> key){
+            if(quota<=0 || source.isEmpty())return List.of();
+            var sorted=source.stream().sorted(Comparator.comparingLong(key).thenComparingInt(g->g.ordinal)).toList();
+            if(sorted.size()<=quota)return sorted;
+            var out=new ArrayList<QuickGroup>(quota);
+            for(int i=0;i<quota;i++)out.add(sorted.get((int)Math.min(sorted.size()-1L,(2L*i+1)*sorted.size()/(2L*quota))));
+            return out;
         }
         private void flushChunk(){if(!chunk.isEmpty()){chunks.add(objects.put(job,List.copyOf(chunk)));chunk.clear();chunkBytes=0;}}
         private void flushBatch(){
             if(batch.isEmpty())return;var groups=new ArrayList<Group>();
-            for(var entry:batch.entrySet()) {var k=entry.getKey();var rows=entry.getValue();groups.add(new Group("G"+(++sequence),k.source(),k.text(),k.context(),k.author(),k.at(),rows.size(),rows.stream().map(Unit::id).toList(),candidates.get(rows.get(0).id())));}
+            for(var entry:batch.entrySet()) {
+                var k=entry.getKey();var rows=entry.getValue();
+                Long likes=quickChat?rows.stream().map(Unit::likeCount).filter(Objects::nonNull).max(Long::compareTo).orElse(null):null;
+                groups.add(new Group("G"+(++sequence),k.source(),k.text(),k.context(),k.author(),k.at(),rows.size(),rows.stream().map(Unit::id).toList(),candidates.get(rows.get(0).id()),likes));
+            }
             inputs.add(objects.put(job,new Input(WorkKind.CLASSIFY,groups,List.of(),null)));batch.clear();batchBytes=0;batchRecords=0;
         }
         public Planned finish(FeedbackSnapshotPort.Receipt receipt) {
-            flushChunk();flushBatch();var counts=new Counts(comments,danmaku,authorComments,authorDanmaku,people.size());
+            flushChunk();
+            if(quickChat)flushQuickGroups(); else flushBatch();
+            var counts=new Counts(comments,danmaku,authorComments,authorDanmaku,people.size());
             if(!counts.equals(receipt.counts()))throw new AgentException("INVALID_EVIDENCE","Snapshot counts differ from exported originals");
             return new Planned(new Snapshot("feedback-snapshot-v1",receipt.dataAsOf(),counts,chunks,HexFormat.of().formatHex(digest.digest())),inputs);
         }
+    }
+    private static String quickText(String text){
+        String normalized=FeedbackTextQuality.normalized(text);
+        String chosen=normalized.isEmpty()?text.strip():normalized;
+        return clipCodePoints(chosen,160);
+    }
+    private static String quickContext(String replyContext){
+        if(replyContext==null || replyContext.isBlank())return "";
+        String raw=replyContext.strip();
+        if(raw.startsWith("[")){
+            try{
+                var tree=JSON.readTree(raw);
+                if(tree!=null && tree.isArray() && !tree.isEmpty()){
+                    String parent=tree.get(0).path("text").asText("");
+                    if(!parent.isBlank())raw=parent;
+                }
+            }catch(Exception ignored){
+                // Retain original string when replyContext is plain text or non-JSON.
+            }
+        }
+        String normalized=FeedbackTextQuality.normalized(raw);
+        return clipCodePoints(normalized.isEmpty()?raw:normalized,100);
+    }
+    private static String clipCodePoints(String s,int limit){
+        int count=s.codePointCount(0,s.length());
+        return count<=limit?s:s.substring(0,s.offsetByCodePoints(0,limit));
     }
     public ResultNode validate(String workId,Input input,List<Proposal> proposals) {
         if(proposals==null || proposals.size()>(input.kind()==WorkKind.CLASSIFY?10:100))throw new AgentException("INVALID_ANALYSIS","Planner rejected: TOPIC_COUNT");

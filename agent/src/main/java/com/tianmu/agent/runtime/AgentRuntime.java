@@ -118,6 +118,15 @@ public class AgentRuntime {
                     progress.argumentCorrections=Math.max(progress.argumentCorrections,count.intValue());}
         }
         int max = maxTurns(run);
+        if (run.snapshot().steps() == 0 && run.execution().exchanges().isEmpty() && run.execution().activeSkills().isEmpty()) {
+            var initial = taskPolicy.initialTool(policyInput(run));
+            if (initial.isPresent()) {
+                var context = context(run, message, max, false);
+                var call = initial.get();
+                if (context.availableTools().stream().anyMatch(tool -> tool.name().equals(call.name()))
+                        && executeTool(run, context, call, progress, true)) return;
+            }
+        }
         for (int step = run.snapshot().steps(); step < max; step++) {
             run.checkpoint();
             run.nextStep();
@@ -132,17 +141,22 @@ public class AgentRuntime {
     private int maxTurns(RunState run){
         return run.executionPolicy()==null?taskPolicy.maxTurns(policyInput(run),harness.policy(run).maxTurns()):run.executionPolicy().foreground().effectiveTurns();
     }
-    private com.tianmu.agent.runtime.spi.TaskExecutionPolicy.Input policyInput(RunState run){return new com.tianmu.agent.runtime.spi.TaskExecutionPolicy.Input(run.task(),run.modelCallLimit(),run.execution().evidence().snapshot(),run.execution().artifactEvidence());}
+    private com.tianmu.agent.runtime.spi.TaskExecutionPolicy.Input policyInput(RunState run){return new com.tianmu.agent.runtime.spi.TaskExecutionPolicy.Input(run.task(),run.modelCallLimit(),run.execution().evidence().snapshot(),run.execution().artifactEvidence(),run.executionPolicy());}
     private ModelContext context(RunState run, String message, int remaining, boolean finalizing) {
         return harness.stage(run, "agent.context", null, null, Map.of("context.observation_count", run.execution().observations().size()),
                 () -> {
-                    var available = tools.definitions(run);
+                    var input = policyInput(run);
+                    var activeSkills = run.execution().activeSkills();
+                    var available = tools.definitions(run).stream()
+                            .filter(tool -> finalizing || taskPolicy.presentTool(input, activeSkills, tool.name())).toList();
                     var context = harness.transform(run, TransformPoint.CONTEXT, new ModelContext(message,
                             run.businessDate, run.owner, run.execution().activeSkills(), run.execution().observations(),
                             finalizing ? List.of() : available, remaining, finalizing,
                             finalizing ? finalizeDirective : "", run.preparedRequest(), run.task(), run.memory(),run.execution().exchanges(),
-                            taskPolicy.project(policyInput(run))));
+                            taskPolicy.project(input)));
                     var capabilities = tools.capabilities(run, finalizing ? available : context.availableTools());
+                    if (!finalizing) capabilities = new CapabilityDirectory(capabilities.publicTools(),
+                            capabilities.skills().stream().filter(skill -> taskPolicy.presentSkill(input, activeSkills, skill.name())).toList());
                     var policy = run.executionPolicy();
                     if (!finalizing && (policy == null || ExecutionPolicySnapshot.Context.usesStableToolOrder(policy.context().projectionVersion())))
                         capabilities = run.execution().orderTools(context.availableTools(), capabilities);

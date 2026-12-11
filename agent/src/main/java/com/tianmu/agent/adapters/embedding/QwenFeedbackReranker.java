@@ -22,6 +22,7 @@ public final class QwenFeedbackReranker implements FeedbackReranker {
     private final String token;
     private final String model;
     private final boolean nativeProtocol;
+    private final boolean singularProtocol;
     private final OkHttpClient http = new OkHttpClient.Builder()
             .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build();
 
@@ -31,18 +32,19 @@ public final class QwenFeedbackReranker implements FeedbackReranker {
     public QwenFeedbackReranker(String endpoint, String token,String model,ObjectMapper json) {
         var uri = URI.create(endpoint);
         nativeProtocol=NATIVE_PATH.equals(uri.getPath());
+        singularProtocol=uri.getPath().endsWith("/rerank");
         if (uri.getHost() == null || uri.getUserInfo() != null || uri.getQuery() != null
-                || uri.getFragment() != null || !(nativeProtocol || uri.getPath().endsWith("/reranks"))
+                || uri.getFragment() != null || !(nativeProtocol || singularProtocol || uri.getPath().endsWith("/reranks"))
                 || !("https".equals(uri.getScheme()) || "http".equals(uri.getScheme())
                 && Set.of("localhost", "127.0.0.1").contains(uri.getHost()))) {
-            throw new IllegalArgumentException("Expected an explicit HTTPS reranks endpoint");
+            throw new IllegalArgumentException("Expected an explicit HTTPS rerank endpoint");
         }
         if (token == null || token.isBlank() || token.chars().anyMatch(c -> c < 33 || c > 126)) {
             throw new IllegalArgumentException("Invalid Qwen rerank token");
         }
         this.endpoint = endpoint;
         this.token = token;
-        if(!Set.of(MODEL,"qwen3.7-text-rerank").contains(model))throw new IllegalArgumentException("Unsupported Qwen rerank model");
+        if(!Set.of(MODEL,"qwen3.7-text-rerank","Qwen/Qwen3-Reranker-4B").contains(model))throw new IllegalArgumentException("Unsupported Qwen rerank model");
         this.model=model;
         this.json = json;
     }
@@ -59,6 +61,9 @@ public final class QwenFeedbackReranker implements FeedbackReranker {
                 parameters.put("return_documents",false);
                 if(!MODEL.equals(model))parameters.put("instruct","Rank by relevance to the same specific issue. Include opposing experiences and distinguish keyword-only matches.");
                 requestPayload=Map.of("model",model,"input",Map.of("query",query,"documents",documents),"parameters",parameters);
+            }else if(singularProtocol){
+                requestPayload=Map.of("model",model,"query",query,"documents",documents,
+                        "instruction",INSTRUCTION,"return_documents",false,"top_n",documents.size());
             }else requestPayload=Map.of("model",model,"query",query,"documents",documents,"instruct",INSTRUCTION,"return_documents",false);
             var payload = json.writeValueAsBytes(requestPayload);
             if (payload.length > 32768) {
@@ -76,7 +81,7 @@ public final class QwenFeedbackReranker implements FeedbackReranker {
             control.beforeDispatch();
             long remaining = Duration.between(Instant.now(), control.deadline()).toMillis();
             if (remaining <= 0) throw new AgentException("DEADLINE_EXCEEDED", "Rerank deadline exceeded");
-            call.timeout().timeout(Math.min(1500, remaining), TimeUnit.MILLISECONDS);
+            call.timeout().timeout(Math.min(5000, remaining), TimeUnit.MILLISECONDS);
             TraceUsage.externalCall();
             Long tokens = null;
             try (var registration = control.cancellation().onCancel(call::cancel); var response = call.execute()) {
@@ -88,12 +93,12 @@ public final class QwenFeedbackReranker implements FeedbackReranker {
                 if (bytes.length > 65536) throw invalid();
                 var root = json.readTree(bytes);
                 if (root == null) throw invalid();
-                var usage = root.path("usage").path("total_tokens");
-                if (usage.isIntegralNumber() && usage.canConvertToLong() && usage.longValue() >= 0) {
-                    tokens = usage.longValue();
-                }
+                tokens = inputTokens(root);
                 var results = nativeProtocol?root.path("output").path("results"):root.path("results");
-                if ((!nativeProtocol && !model.equals(root.path("model").asText())) || !results.isArray()
+                var echoedModel = root.path("model");
+                boolean modelMatches = nativeProtocol || model.equals(echoedModel.asText())
+                        || singularProtocol && (echoedModel.isMissingNode() || echoedModel.isNull());
+                if (!modelMatches || !results.isArray()
                         || results.size() != documents.size()) throw invalid();
                 var scores = new ArrayList<Double>(Collections.nCopies(documents.size(), null));
                 for (var item : results) {
@@ -114,6 +119,14 @@ public final class QwenFeedbackReranker implements FeedbackReranker {
             control.checkpoint();
             throw new AgentException("RERANK_UNAVAILABLE", "Qwen rerank request failed");
         }
+    }
+
+    private static Long inputTokens(com.fasterxml.jackson.databind.JsonNode root) {
+        for (var usage : List.of(root.path("meta").path("tokens").path("input_tokens"),
+                root.path("tokens").path("input_tokens"), root.path("usage").path("total_tokens"))) {
+            if (usage.isIntegralNumber() && usage.canConvertToLong() && usage.longValue() >= 0) return usage.longValue();
+        }
+        return null;
     }
 
     private static AgentException invalid() {

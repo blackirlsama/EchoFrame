@@ -67,8 +67,26 @@ class FeedbackPipelineHttpTest {
         });
     }
     @Test void parallelSourcesShareSnapshotAndReportIsSavedBeforeDelivery() throws Exception {run(false,false);}
-    @Test void emptySourcesStillSaveAReportWithoutEmbedding() throws Exception {run(true,false);}
+    @Test void emptySourcesDeliverTextWithoutEmbeddingOrReport() throws Exception {run(true,false);}
     @Test void originalCreatorReviewObtainsVideoEvidenceAndDeliversTheAnswerOnThePage()throws Exception {run(false,true);}
+    @Test void pureReportInSourcePipelineSkipsVisionForAnEmptyExport()throws Exception{pureReport(true);}
+    @Test void pureReportInSourcePipelineReusesScreenedExportWithVideo()throws Exception{pureReport(false);}
+    private void pureReport(boolean noData)throws Exception{
+        empty.set(noData);
+        var run=runs.create("请为视频1001生成最近一周的观众反馈报告",owner);
+        long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(30);
+        while(!AgentTypes.terminal(run.snapshot().status()) && System.nanoTime()<end)Thread.sleep(20);
+        assertEquals(Status.SUCCEEDED,run.snapshot().status(),run.snapshot().errorCode());
+        assertEquals(1,exports.get());
+        if(noData){
+            verifyNoInteractions(video);assertTrue(run.execution().artifactEvidence().isEmpty());
+            assertTrue(run.snapshot().answer().text().startsWith("这段时间没有新增评论或弹幕"));
+            assertEquals(0,embeddings.get());assertEquals(3,run.snapshot().modelCalls());
+        }else{
+            verify(video).analyze(anyLong(),any(),any(),anyString(),any(),any());
+            assertEquals(1,run.execution().artifactEvidence().size());assertEquals(5,run.snapshot().modelCalls());
+        }
+    }
     void run(boolean noData,boolean includeVideo)throws Exception {
         empty.set(noData);
         String query=includeVideo?"请结合这条视频的内容、评论和弹幕做一次创作者复盘：观众集中在哪一段提出了什么问题，下一版该怎么改？请给出播放时间和可核对的原话。如果没有足够证据表明某一段集中出现问题，请直接说明。"
@@ -79,13 +97,17 @@ class FeedbackPipelineHttpTest {
         assertEquals(Status.SUCCEEDED,run.snapshot().status(),run.snapshot().errorCode());assertEquals(1,exports.get());
         assertEquals(noData?0:2,embeddings.get());assertEquals(includeVideo?5:3,run.snapshot().modelCalls());
         var result=run.execution().observations().stream().filter(r->r.tool().equals("create_feedback_report")).findFirst().orElseThrow();
-        assertEquals("READY",result.data().get("status"));assertTrue(run.execution().hasReport(result.evidenceId()));
         String answer=run.snapshot().answer().text();
-        assertTrue(answer.contains(noData?"没有观众反馈":"00:01"),answer);
-        if(!noData){
-            assertTrue(answer.contains("「没声音」"),answer);
-            assertTrue(answer.contains("评论（无播放时间）"),answer);
+        if(noData){
+            assertTrue(FeedbackChatSummary.isEmptyReceipt(result));
+            assertTrue(answer.startsWith("这段时间没有新增评论或弹幕"));
+            assertFalse(run.execution().hasReport(result.evidenceId()));
+            return;
         }
+        assertEquals("READY",result.data().get("status"));assertTrue(run.execution().hasReport(result.evidenceId()));
+        assertTrue(answer.contains("00:01"),answer);
+        assertTrue(answer.contains("「没声音」"),answer);
+        assertTrue(answer.contains("评论（无播放时间）"),answer);
         assertTrue(answer.contains(result.data().get("url").toString()));
         var job=analysis.forRun(run.id);assertEquals(FeedbackPreparationService.VERSION,job.request().rulesVersion());
         assertEquals(noData?0:24,job.snapshot().counts().total());assertEquals(noData?0:3,job.snapshot().counts().uniqueAudience());

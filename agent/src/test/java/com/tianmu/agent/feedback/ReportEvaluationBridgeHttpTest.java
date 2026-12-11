@@ -47,7 +47,9 @@ class ReportEvaluationBridgeHttpTest {
     }
     @Autowired RunService runs;@Autowired MockMvc mvc;@Autowired ObjectMapper mapper;
     @Autowired FeedbackAnalysisService analysis;
+    @Autowired com.tianmu.agent.preparation.PreparationService preparation;
     @MockBean ModelPort model;@MockBean FeedbackSnapshotPort source;
+    @MockBean com.tianmu.agent.query.VideoSearchPort videoSearch;
     @Value("${harness.trace.directory}") String traceDirectory;
     final AccessScope owner=new AccessScope("demo","alice",Set.of(1001L));
     final AtomicBoolean empty=new AtomicBoolean(),authorized=new AtomicBoolean(true);
@@ -68,6 +70,7 @@ class ReportEvaluationBridgeHttpTest {
 
     @BeforeEach void script(){
         analysis.clock(TASK_CLOCK);
+        preparation.businessClock(TASK_CLOCK);
         empty.set(false);authorized.set(true);
         doAnswer(inv->{if(!authorized.get())throw new AgentException("FORBIDDEN","fixture revoked");return null;}).when(source).authorize(any(),anyLong());
         when(source.export(any(),any(),any(),any())).thenAnswer(inv->{Request request=inv.getArgument(0);java.util.function.Consumer<List<Unit>> sink=inv.getArgument(3);var rows=new ArrayList<Unit>();
@@ -84,11 +87,45 @@ class ReportEvaluationBridgeHttpTest {
     @Test void capturesDeliveredProductReportBytesForEvaluationBridge()throws Exception{
         capture("product-success",PROMPT,false,Status.SUCCEEDED);
     }
-    @Test void capturesLegitimateEmptyProductReportWithoutInventingTopics()throws Exception{
+    @Test void capturesTextOnlySuccessWhenNoFeedbackIsAvailable()throws Exception{
         capture("product-empty",PROMPT,true,Status.SUCCEEDED);
     }
     @Test void capturesNeedsInputWithoutReportWhenProductRefusesTheRange()throws Exception{
         capture("product-needs-input",OUT_OF_RANGE_PROMPT,false,Status.NEEDS_INPUT);
+    }
+    @Test void aTitleOnlyOrDatedClarificationDeliversTheReportThroughTheHttpEntry()throws Exception{
+        String title="佳能 R5 Mark II";
+        when(videoSearch.search(any(),eq(owner),any())).thenAnswer(call->{
+            com.tianmu.agent.query.VideoSearchPort.Search query=call.getArgument(0);
+            assertEquals(title,query.query());
+            return new com.tianmu.agent.query.VideoSearchPort.Page(List.of(
+                    new com.tianmu.agent.query.VideoSearchPort.Candidate("1001",title+" 深度体验评测",31000,TASK_NOW)),1,false);
+        });
+        for(String reply:List.of(title,"看"+title+" 这期，时间选 2026-11-03 到 2026-11-09")){
+            var first=submitReportTurn(Map.of("message","帮我把这个做成一份观众反馈报告，不读取视频内容"));
+            awaitStatus(first,Status.NEEDS_INPUT);
+            var followup=Map.of("message",reply,"sessionId",first.sessionId,"replyToRunId",first.id);
+            mvc.perform(post("/api/agent/runs").header("Authorization","Bearer demo-bob").contentType("application/json")
+                    .content(mapper.writeValueAsBytes(followup))).andExpect(status().isNotFound());
+            var next=submitReportTurn(followup);
+            assertEquals(first.sessionId,next.sessionId);
+            awaitStatus(next,Status.SUCCEEDED);
+            var report=next.execution().observations().stream().filter(row->row.tool().equals("generate_feedback_report")).findFirst().orElseThrow();
+            var received=mvc.perform(get(report.data().get("json_url").toString()).header("Authorization","Bearer demo-alice"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.scope.video_id").value("1001"));
+            if(!reply.equals(title))received.andExpect(jsonPath("$.scope.end").value("2026-11-10T00:00"));
+        }
+    }
+
+    private RunState submitReportTurn(Map<String,?> body)throws Exception{
+        var response=mvc.perform(post("/api/agent/runs").header("Authorization","Bearer demo-alice").contentType("application/json")
+                .content(mapper.writeValueAsBytes(body))).andExpect(status().isAccepted()).andReturn().getResponse();
+        return runs.owned(UUID.fromString(mapper.readTree(response.getContentAsByteArray()).get("runId").asText()),owner);
+    }
+    private static void awaitStatus(RunState run,Status expected)throws InterruptedException{
+        long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(30);
+        while(!AgentTypes.terminal(run.snapshot().status()) && System.nanoTime()<deadline)Thread.sleep(20);
+        assertEquals(expected,run.snapshot().status(),()->run.snapshot().errorCode()+" "+run.snapshot().clarification());
     }
 
     private void capture(String bundleId,String prompt,boolean noData,Status expected)throws Exception{
@@ -120,7 +157,7 @@ class ReportEvaluationBridgeHttpTest {
         runRecord.put("clarification",run.snapshot().clarification());
         runRecord.put("error_code",run.snapshot().errorCode());
 
-        if(expected==Status.SUCCEEDED){
+        if(expected==Status.SUCCEEDED && !noData){
             var receipt=run.execution().observations().stream().filter(r->r.tool().equals("generate_feedback_report")).findFirst().orElseThrow();
             String jsonUrl=receipt.data().get("json_url").toString();
             String htmlUrl=receipt.data().get("url").toString();
@@ -130,8 +167,11 @@ class ReportEvaluationBridgeHttpTest {
                     .andExpect(jsonPath("$.schemaVersion").value("feedback-report-json-v1"))
                     .andExpect(jsonPath("$.scope.video_id").value("1001"))
                     .andExpect(jsonPath("$.scope.start").value(START+"T00:00"))
-                    .andExpect(jsonPath("$.scope.end").value(END+"T00:00"))
-                    .andExpect(jsonPath("$.method.raw").value(noData?0:40))
+                    .andExpect(jsonPath("$.scope.end").value(java.time.LocalDate.parse(END).plusDays(1)+"T00:00"))
+                    .andExpect(jsonPath("$.method.eligible_comments").value(noData?0:20))
+                    .andExpect(jsonPath("$.method.eligible_danmaku").value(noData?0:20))
+                    .andExpect(jsonPath("$.originalSearchPool.length()").value(noData?0:40))
+                    .andExpect(jsonPath("$.method.raw").doesNotExist())
                     .andReturn().getResponse();
             byte[] jsonBytes=jsonResponse.getContentAsByteArray();
             var htmlResponse=mvc.perform(get(htmlUrl).header("Authorization","Bearer demo-alice"))
@@ -165,12 +205,21 @@ class ReportEvaluationBridgeHttpTest {
             manifest.put("responses",responses);
             manifest.put("access_checks",checks);
         }else{
-            assertTrue(run.execution().observations().stream().noneMatch(r->r.tool().equals("generate_feedback_report")),
-                    "a refused range must not produce a report artifact");
+            assertTrue(run.execution().artifactEvidence().isEmpty());
             runRecord.put("artifact_id",null);
-            runRecord.put("evidence_id",null);
-            runRecord.put("receipt_tool",null);
-            runRecord.put("receipt",null);
+            if(noData){
+                var receipt=run.execution().observations().stream().filter(FeedbackChatSummary::isEmptyReceipt).findFirst().orElseThrow();
+                assertTrue(run.snapshot().answer().text().startsWith("这段时间没有新增评论或弹幕"));
+                runRecord.put("answer_text",run.snapshot().answer().text());
+                runRecord.put("evidence_id",receipt.evidenceId());
+                runRecord.put("receipt_tool",receipt.tool());
+                runRecord.put("receipt",receipt.data());
+            }else{
+                assertTrue(run.execution().observations().stream().noneMatch(r->r.tool().equals("generate_feedback_report")));
+                runRecord.put("evidence_id",null);
+                runRecord.put("receipt_tool",null);
+                runRecord.put("receipt",null);
+            }
             runRecord.put("json_url",null);
             runRecord.put("html_url",null);
             var responses=new LinkedHashMap<String,Object>();

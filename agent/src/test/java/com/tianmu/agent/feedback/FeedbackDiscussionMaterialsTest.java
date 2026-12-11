@@ -11,6 +11,20 @@ import static org.junit.jupiter.api.Assertions.*;
 class FeedbackDiscussionMaterialsTest {
     private final ObjectMapper json=new ObjectMapper();
     private Unit row(int id,String text,String context){return new Unit("C:"+id,Source.COMMENT,""+id,text,context,false,null,"viewer",Instant.now(),0L);}
+    @Test void popularRootKeepsTheFiveHighestLikedVerifiedReplies(){
+        var rows=new ArrayList<Unit>();
+        rows.add(row(1,"请问字幕设置要从哪里找",""));
+        for(int id=2;id<=8;id++)rows.add(new Unit("C:"+id,Source.COMMENT,""+id,"讨论回复"+id,
+                "[{\"id\":\"1\"}]",false,null,"viewer"+id,Instant.now(),(long)id));
+        var compression=new FeedbackCompression(null,null,FeedbackCompressionProperties.defaults(),json);
+        compression.tieredPolicy(new FeedbackTieredProperties(true,32768));
+        var control=new com.tianmu.agent.runtime.control.CallControl(Instant.now().plusSeconds(10),new com.tianmu.agent.runtime.control.CancellationToken());
+        var parts=List.of(compression.prepare(Source.COMMENT,rows,control));
+        var material=compression.directMaterial(new Blob("fb_"+"0".repeat(32)+".json",1,"0".repeat(64)),new Counts(8,0,0,0,8),parts,control);
+        var result=FeedbackDiscussionMaterials.attach(material,parts,json);
+        assertEquals(List.of("C:8","C:7","C:6","C:5","C:4"),result.inputs().get(0).groups().get(0).replies().stream().map(FeedbackModels.Reply::id).toList());
+        assertEquals(List.of("C:2","C:3"),result.unclassified());
+    }
     @Test void attachesOnlyTrueDescendantsAndPreservesCountsAndThreeQuoteLimit(){
         var root=row(1,"小美人唱得太好了","");
         var reply=row(2,"IP错误","[{\"id\":\"1\",\"author\":false,\"text\":\"小美人唱得太好了\"}]");

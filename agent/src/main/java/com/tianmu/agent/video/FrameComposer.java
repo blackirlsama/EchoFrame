@@ -14,7 +14,7 @@ import javax.imageio.ImageIO;
 /** A timestamped contact sheet for providers accepting one image per call. */
 final class FrameComposer {
     byte[] compose(List<VideoContent.Frame> frames, CallControl control) {
-        if (frames == null || frames.isEmpty() || frames.size() > 12) throw invalid();
+        if (frames == null || frames.isEmpty() || frames.size() > com.tianmu.agent.core.VideoContent.Sampling.MAX_FRAMES) throw invalid();
         control.checkpoint();
         int columns=frames.size()==4?2:Math.min(3,frames.size());
         var sheet = new BufferedImage(columns * 640, ((frames.size() + columns - 1) / columns) * 400, BufferedImage.TYPE_INT_RGB);
@@ -41,7 +41,7 @@ final class FrameComposer {
         finally { graphics.dispose(); }
     }
 
-    private BufferedImage decode(String base64) throws IOException {
+    static BufferedImage decode(String base64) throws IOException {
         if (base64 == null || base64.length() > 140_000) throw invalid();
         try (var input = ImageIO.createImageInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(base64)))) {
             var readers = ImageIO.getImageReaders(input);
@@ -56,5 +56,5 @@ final class FrameComposer {
         }
     }
 
-    private AgentException invalid() { return new AgentException("INVALID_VIDEO_ANALYSIS", "Invalid sampled frame image"); }
+    private static AgentException invalid() { return new AgentException("INVALID_VIDEO_ANALYSIS", "Invalid sampled frame image"); }
 }

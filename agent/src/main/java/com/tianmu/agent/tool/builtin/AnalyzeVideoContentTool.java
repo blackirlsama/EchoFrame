@@ -1,6 +1,8 @@
 package com.tianmu.agent.tool.builtin;
 
+import com.tianmu.agent.application.FeedbackVisionFallback;
 import com.tianmu.agent.core.AgentTypes.*;
+import com.tianmu.agent.core.FeedbackAnalysis.VisionFallbackReason;
 import com.tianmu.agent.tool.*;
 import com.tianmu.agent.video.*;
 import org.springframework.stereotype.Component;
@@ -16,6 +18,17 @@ public final class AnalyzeVideoContentTool implements AgentTool {
     public boolean batchable() { return true; }
     public boolean parallelSafe(){return true;}
     public ToolResult execute(ToolCall call, ToolContext context) {
+        try{return analyze(call,context);}
+        catch(com.tianmu.agent.core.AgentException failure){
+            if(com.tianmu.agent.application.FeedbackRequestRecovery.missingVideo(failure.code()))
+                return new ToolResult(name(),Map.of("status","VIDEO_UNAVAILABLE","reason",failure.code()),null);
+            var reason = VisionFallbackReason.fromCode(failure.code());
+            if (reason != null && context.permitsFeedbackVisionFallback())
+                return new ToolResult(name(), Map.of("status", FeedbackVisionFallback.STATUS, "reason", reason.name()), null);
+            throw failure;
+        }
+    }
+    private ToolResult analyze(ToolCall call, ToolContext context) {
         long id=ToolArguments.integer(call,"video_id");
         Long start=call.arguments().containsKey("start_ms")?ToolArguments.integer(call,"start_ms"):null;
         Long end=call.arguments().containsKey("end_ms")?ToolArguments.integer(call,"end_ms"):null;
@@ -23,6 +36,8 @@ public final class AnalyzeVideoContentTool implements AgentTool {
         if(start==null && end==null && window.isPresent()) { start=window.get().initialStartMs(); end=window.get().endMs(); }
         final Long selectedStart=start, selectedEnd=end;
         context.checkVideoQuery(id,selectedStart,selectedEnd);
+        var emptyReport=context.screenReportBeforeVision(id);
+        if (emptyReport.isPresent()) return emptyReport.get();
         String focus=call.arguments().containsKey("focus")?ToolArguments.text(call,"focus"):"";
         if(video!=null && video.reuseEnabled() && window.isPresent()
                 && selectedStart!=null && selectedStart==window.get().initialStartMs() && selectedEnd==window.get().endMs()){

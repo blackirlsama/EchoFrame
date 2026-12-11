@@ -60,15 +60,16 @@ class MysqlContentWorkIntegrationTest {
         var objects=new com.tianmu.agent.adapters.storage.FileObjectStore(directory.resolve("run-evidence"));
         try(var cache=new com.tianmu.agent.adapters.storage.RedisMemoryCache(json,false,"127.0.0.1",0,"")) {
             UUID runId,sessionId;
+            String evidenceId = "ev_" + UUID.randomUUID();
             try(var repository=new com.tianmu.agent.adapters.storage.MysqlRunRepository(source,json,cache,objects,Duration.ofSeconds(30),16)) {
                 var run=repository.create("typed audio evidence",viewer,null,UUID.randomUUID().toString(),null).run();runId=run.id;sessionId=run.sessionId;
                 assertTrue(run.start());
-                run.execution().evidence().put(new com.tianmu.agent.core.AgentTypes.Evidence("ev_transcript_it",run.id,viewer,null,null,null,null,null,null,null,facts));
-                assertEquals(facts,run.execution().evidence().get("ev_transcript_it").transcript());
+                run.execution().evidence().put(new com.tianmu.agent.core.AgentTypes.Evidence(evidenceId,run.id,viewer,null,null,null,null,null,null,null,facts));
+                assertEquals(facts,run.execution().evidence().get(evidenceId).transcript());
             }
             try(var restored=new com.tianmu.agent.adapters.storage.MysqlRunRepository(source,json,cache,objects,Duration.ofSeconds(30),16)) {
                 try {
-                    var result=restored.load(runId,viewer).execution().evidence().get("ev_transcript_it");
+                    var result=restored.load(runId,viewer).execution().evidence().get(evidenceId);
                     assertEquals(facts,result.transcript());assertNull(result.videoContent());assertNull(result.data());
                 }finally{restored.deleteSession(sessionId,viewer);}
             }

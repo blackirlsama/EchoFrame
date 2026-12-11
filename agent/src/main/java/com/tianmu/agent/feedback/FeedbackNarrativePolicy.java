@@ -17,32 +17,62 @@ public final class FeedbackNarrativePolicy {
             +"|"+NUMBER+"(?:\\.[0-9]+)?[%％]的(?:观众|用户|评论|弹幕|反馈)"
             +"|百分之"+NUMBER+"的(?:观众|用户|评论|弹幕|反馈)");
     private static final Pattern REFERENCES=Pattern.compile(
-            "(?<![A-Za-z0-9_])(?:[GCKT][1-9][0-9]*|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:T[1-9][0-9]*)(?![A-Za-z0-9_])");
+            "(?<![A-Za-z0-9_])(?:[DEGCKT]:?[1-9][0-9]*|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:T[1-9][0-9]*)(?![A-Za-z0-9_])");
+    private static final Pattern EXAGGERATION=Pattern.compile(
+            "(?:大?多数|绝大(?:多数|部分)|大部分|一半|半数)\\s*(?:的?)(?:观众|用户|评论|弹幕|反馈|人)"
+            +"|半数以上|过半(?:的)?(?:观众|用户|评论|弹幕|反馈|人)|全网\\s*(?:都|一致)|普遍\\s*(?:不满|认为|反映|吐槽|认可)"
+            +"|(?:几乎|近乎)\\s*(?:所有|全体)(?:的)?(?:观众|用户|评论|弹幕|反馈|人)"
+            +"|清一色|一边倒|一致认为|所有(?:观众|用户|人)都");
+    private static final Pattern EXAGGERATION_NEGATION=Pattern.compile(
+            "(?:并非是?|并不是|倒不是|不是|远算不上|算不上|不算|谈不上|远非|并未|没有|没到|并不|未必)(?:\\s*的)?\\s*$");
     private static final Pattern QUOTE=Pattern.compile("“([^”]*)”|「([^」]*)」|\"([^\"]*)\"");
 
     public static void validate(Input input,List<Proposal> proposals){
-        String corpus=corpus(input);
+        String source=sourceCorpus(input.groups());
+        String corpus=corpus(input,source);
         for(var proposal:proposals){
-            for(String text:List.of(proposal.title(),proposal.observation(),proposal.recommendation())){
-                String generated=withoutVerifiedQuotes(text,corpus);
-                if(COUNTS.matcher(generated).find())reject(proposals,"NARRATIVE_DATASET_COUNTS");
-                var refs=REFERENCES.matcher(generated);
-                while(refs.find()){
-                    // G1 can be a real device model. Only source-supported identifiers are exempt.
-                    String token=refs.group();
-                    if(!Pattern.compile("(?<![A-Za-z0-9_])"+Pattern.quote(token)+"(?![A-Za-z0-9_])").matcher(corpus).find())
-                        reject(proposals,"NARRATIVE_INTERNAL_REFERENCE");
-                }
-            }
+            for(String text:List.of(proposal.title(),proposal.observation(),proposal.recommendation(),proposal.tone(),proposal.replyDraft(),proposal.videoComparison()))
+                validateText(text,corpus,source,proposals);
         }
     }
-    private static String corpus(Input input){
+
+    static void validateSourceProse(List<Group> groups,List<Proposal> proposals,String... texts){
+        validateSourceProse(groups,null,proposals,texts);
+    }
+
+    static void validateSourceProse(List<Group> groups,com.tianmu.agent.core.VideoContent.Facts video,List<Proposal> proposals,String... texts){
+        String source=sourceCorpus(groups);
+        String corpus=appendVideo(new StringBuilder(source),video).toString();
+        for(String text:texts)validateText(text,corpus,source,proposals);
+    }
+
+    private static void validateText(String text,String corpus,String source,List<Proposal> proposals){
+        String generated=withoutVerifiedQuotes(text,corpus);
+        if(COUNTS.matcher(generated).find())reject(proposals,"NARRATIVE_DATASET_COUNTS");
+        if(hasUnnegatedExaggeration(withoutVerifiedQuotes(text,source)))reject(proposals,"NARRATIVE_EXAGGERATION");
+        var refs=REFERENCES.matcher(generated);
+        while(refs.find()){
+            // G1 can be a real device model. Only source-supported identifiers are exempt.
+            String token=refs.group();
+            if(!Pattern.compile("(?<![A-Za-z0-9_])"+Pattern.quote(token)+"(?![A-Za-z0-9_])").matcher(corpus).find())
+                reject(proposals,"NARRATIVE_INTERNAL_REFERENCE");
+        }
+    }
+
+    private static String sourceCorpus(List<Group> groups){
         var text=new StringBuilder();
-        input.groups().forEach(g->text.append(g.text()).append('\n').append(g.replyContext()).append('\n'));
-        input.groups().forEach(g->g.replies().forEach(r->text.append(r.text()).append('\n')));
-        input.children().forEach(t->text.append(t.title()).append('\n').append(t.observation()).append('\n').append(t.recommendation()).append('\n'));
-        if(input.video()!=null){text.append(input.video().summary()).append('\n').append(input.video().transcript());input.video().moments().forEach(m->text.append('\n').append(m.observation()));}
+        groups.forEach(g->text.append(g.text()).append('\n').append(g.replyContext()).append('\n'));
+        groups.forEach(g->g.replies().forEach(r->text.append(r.text()).append('\n')));
         return text.toString();
+    }
+    private static String corpus(Input input,String source){
+        var text=new StringBuilder(source);
+        input.children().forEach(t->text.append(t.title()).append('\n').append(t.observation()).append('\n').append(t.recommendation()).append('\n'));
+        return appendVideo(text,input.video()).toString();
+    }
+    private static StringBuilder appendVideo(StringBuilder text,com.tianmu.agent.core.VideoContent.Facts video){
+        if(video!=null){text.append(video.summary()).append('\n').append(video.transcript());video.moments().forEach(m->text.append('\n').append(m.observation()));}
+        return text;
     }
     private static String withoutVerifiedQuotes(String text,String corpus){
         var quotes=QUOTE.matcher(text);var clean=new StringBuilder();int end=0;
@@ -52,6 +82,14 @@ public final class FeedbackNarrativePolicy {
             clean.append(!content.isBlank() && corpus.contains(content)?" ":quotes.group());end=quotes.end();
         }
         return clean.append(text,end,text.length()).toString();
+    }
+    private static boolean hasUnnegatedExaggeration(String text){
+        var matches=EXAGGERATION.matcher(text);
+        while(matches.find()){
+            String prefix=text.substring(Math.max(0,matches.start()-6),matches.start());
+            if(!EXAGGERATION_NEGATION.matcher(prefix).find())return true;
+        }
+        return false;
     }
     private static void reject(List<Proposal> proposals,String issue){
         throw new FeedbackCorrectionException(new Correction(proposals,List.of(),List.of(),List.of(),issue));

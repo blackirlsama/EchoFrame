@@ -60,6 +60,7 @@ public class RunState implements EvidenceContext {
     public final String message;
     public final Instant createdAt;
     public final LocalDate businessDate;
+    private final Instant businessAcceptedAt;
     private final ExecutionState execution;
     private final RunEventStore events;
     private volatile Status status = Status.QUEUED;
@@ -103,9 +104,15 @@ public class RunState implements EvidenceContext {
     }
     public RunState(UUID id, UUID sessionId, long turnSeq, AccessScope owner, String message, String query,
                     Instant created, Instant deadline, RunBackend backend, RunEventStore events, EvidenceStore evidence, boolean restored) {
+        this(id, sessionId, turnSeq, owner, message, query, created, deadline, backend, events, evidence, restored, created);
+    }
+    public RunState(UUID id, UUID sessionId, long turnSeq, AccessScope owner, String message, String query,
+                    Instant created, Instant deadline, RunBackend backend, RunEventStore events, EvidenceStore evidence,
+                    boolean restored, Instant businessAcceptedAt) {
         this.id = id; this.sessionId = sessionId; this.turnSeq = turnSeq; this.owner = owner; this.message = message;
         this.executionQuery = query; this.createdAt = created; this.deadline = deadline; this.backend = backend;
-        this.businessDate = created.atZone(ZoneId.of("Asia/Shanghai")).toLocalDate();
+        this.businessAcceptedAt = Objects.requireNonNull(businessAcceptedAt);
+        this.businessDate = businessAcceptedAt.atZone(ZoneId.of("Asia/Shanghai")).toLocalDate();
         this.events = events; this.execution = new ExecutionState(evidence); this.persistedControl = restored;
     }
     public synchronized void bindPersistedControl(int limit) { persistedControl = true; modelCallLimit = limit; }
@@ -149,6 +156,7 @@ public class RunState implements EvidenceContext {
     public UUID runId() { return id; }
     public AccessScope scope() { return owner; }
     public LocalDate businessDate() { return businessDate; }
+    public Instant businessAcceptedAt() { return businessAcceptedAt; }
     public EvidenceStore evidenceStore() { return execution.evidence(); }
     public RunEventStore events() { return events; }
     public synchronized Snapshot snapshot() {
@@ -281,7 +289,8 @@ public class RunState implements EvidenceContext {
     public boolean clarify(TurnControl.Reservation reservation, String text) {
         return publish(reservation, Status.NEEDS_INPUT, null, text, null, StopReason.CLARIFICATION);
     }
-    public void fail(String code) {
+    public void fail(String code) { failWithMessage(code,null); }
+    public void failWithMessage(String code,String message) {
         StopReason reason = switch (code) {
             case "DEADLINE_EXCEEDED" -> StopReason.DEADLINE_EXCEEDED;
             case "TOOL_FAILURE_LIMIT" -> StopReason.TOOL_FAILURE_LIMIT;
@@ -291,7 +300,7 @@ public class RunState implements EvidenceContext {
             case "NO_PROGRESS" -> StopReason.NO_PROGRESS;
             default -> StopReason.ERROR;
         };
-        publish(null, Status.FAILED, null, null, code, reason);
+        stop(Status.FAILED,code,reason,message);
     }
     public void timeout() { fail("DEADLINE_EXCEEDED"); }
     /** Watchdog-only fast path: no aggregate monitor, storage, terminal observers or public DONE. */
@@ -308,7 +317,7 @@ public class RunState implements EvidenceContext {
         publish(null, Status.CANCELLED, null, null, null, reason);
     }
     private boolean publish(TurnControl.Reservation reservation, Status target, Answer value, String text, String code, StopReason reason) {
-        if (target == Status.FAILED || target == Status.CANCELLED) return stop(target, code, reason);
+        if (target == Status.FAILED || target == Status.CANCELLED) return stop(target, code, reason, null);
         List<Consumer<Snapshot>> observers; Snapshot completed; boolean won;
         synchronized (this) {
             if (com.tianmu.agent.core.AgentTypes.terminal(status)) return false;
@@ -341,19 +350,20 @@ public class RunState implements EvidenceContext {
         observers.forEach(observer -> notifyObserver(observer, completed));
         return won;
     }
-    private boolean stop(Status target, String code, StopReason reason) {
-        if (!requestStop(target, code, reason)) return false;
+    private boolean stop(Status target, String code, StopReason reason, String message) {
+        if (!requestStop(target, code, reason, message)) return false;
         return commitPendingTerminal(Instant.now());
     }
-    private boolean requestStop(Status target, String code, StopReason reason) {
+    private boolean requestStop(Status target, String code, StopReason reason, String message) {
         synchronized (this) {
             if (com.tianmu.agent.core.AgentTypes.terminal(status) || pendingTerminal != null || discarded) return false;
             // A worker woken by watchdog cancellation must not replace the timeout with CANCELLED/SHUTDOWN.
             if (turnControl.state().reason() == StopReason.DEADLINE_EXCEEDED) {
-                target = Status.FAILED; code = "DEADLINE_EXCEEDED"; reason = StopReason.DEADLINE_EXCEEDED;
+                target = Status.FAILED; code = "DEADLINE_EXCEEDED"; reason = StopReason.DEADLINE_EXCEEDED; message = null;
             }
             Snapshot base = snapshot();
-            Snapshot proposed = new Snapshot(id, target, createdAt, steps, null, null, code, base.traceId(), reason, modelCalls,
+            Answer failureAnswer = message == null ? null : new Answer(message,List.of());
+            Snapshot proposed = new Snapshot(id, target, createdAt, steps, failureAnswer, null, code, base.traceId(), reason, modelCalls,
                     base.route(), base.faqId(), base.faqVersion(), base.preparation(), task, preparationCalls,
                     modelCalls + preparationCalls + externalModelCalls + backgroundModelCalls, sessionId, turnSeq, null, backgroundModelCalls,executionPolicy);
             pendingTerminal = new PendingTerminal(proposed, target == Status.FAILED ? "ERROR" : "ABORT",
@@ -392,7 +402,7 @@ public class RunState implements EvidenceContext {
             if (now.isBefore(terminalReconciliationAt())) return;
             expired = pendingTerminal == null;
         }
-        if (expired) requestStop(Status.FAILED, "DEADLINE_EXCEEDED", StopReason.DEADLINE_EXCEEDED);
+        if (expired) requestStop(Status.FAILED, "DEADLINE_EXCEEDED", StopReason.DEADLINE_EXCEEDED, null);
     }
     synchronized void deferTerminalReconciliation(Instant now) {
         if (pendingTerminal == null || now.isBefore(terminalRetryAt)) return;

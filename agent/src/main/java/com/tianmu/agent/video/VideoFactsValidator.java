@@ -16,8 +16,11 @@ final class VideoFactsValidator {
     }
 
     static void media(VideoContent.Source source, VideoContent.Media media, long from, long to) {
+        media(source, media, from, to, VideoContent.Sampling.MAX_FRAMES);
+    }
+    static void media(VideoContent.Source source, VideoContent.Media media, long from, long to, int maxFrames) {
         if (media == null || !source.equals(media.source()) || media.startMs() != from || media.endMs() != to
-                || media.frames() == null || media.frames().isEmpty() || media.frames().size() > 12)
+                || media.frames() == null || media.frames().isEmpty() || media.frames().size() > maxFrames)
             throw new AgentException("INVALID_EVIDENCE", "Video sample does not match authorized source and range");
         for (var frame : media.frames()) {
             if (frame == null || frame.atMs() < from || frame.atMs() >= to || frame.jpegBase64() == null || frame.jpegBase64().length() > 140_000)
@@ -40,9 +43,26 @@ final class VideoFactsValidator {
                     throw new IllegalArgumentException();
                 moments.add(new VideoContent.Moment(moment.path("atMs").longValue(), moment.path("observation").textValue()));
             }
+            var sampledAtMs = media.frames().stream().map(VideoContent.Frame::atMs).toList();
+            if (!moments.isEmpty() && moments.size() == sampledAtMs.size()
+                    && sampledAtMs.get(0) > media.startMs()
+                    && moments.get(0).atMs() >= media.startMs() && moments.get(0).atMs() < sampledAtMs.get(0)) {
+                boolean tailExact = true;
+                for (int i = 1; i < moments.size(); i++) {
+                    if (moments.get(i).atMs() != sampledAtMs.get(i)) {
+                        tailExact = false;
+                        break;
+                    }
+                }
+                if (tailExact) {
+                    moments.set(0, new VideoContent.Moment(sampledAtMs.get(0), moments.get(0).observation()));
+                    com.tianmu.agent.harness.trace.TraceAttributes.apply(
+                            io.opentelemetry.api.trace.Span.current(), java.util.Map.of("model.response_repaired", true));
+                }
+            }
             return new VideoContent.Facts("video-content-v1", media.source().videoId(), media.source().sourceVersion(), media.startMs(), media.endMs(),
                     response.path("summary").textValue(), moments, transcript, transcript.isBlank() ? "SAMPLED_FRAMES" : "SAMPLED_FRAMES_AND_AUDIO_TRANSCRIPT",
-                    media.frames().stream().map(VideoContent.Frame::atMs).toList(), model, Instant.now(),
+                    sampledAtMs, model, Instant.now(),
                     timed == null ? null : timed.precision().name(), timed == null ? null : timed.segments().stream()
                     .map(s -> new VideoContent.TranscriptSegment(s.startMs(), s.endMs(), s.text())).toList());
         } catch (IllegalArgumentException e) {

@@ -19,8 +19,24 @@ class VideoContentCacheTest {
         verify(db).update("DELETE FROM agent_video_content_cache ORDER BY updated_at LIMIT ?",1L);
         when(db.queryForList(anyString(),eq(String.class),eq("key"))).thenReturn(List.of(mapper.writeValueAsString(facts)));
         assertEquals(facts,cache.get("key"));
+        assertTrue(cache.thumbnails("key").isEmpty());
         var expiring=new VideoContentCache(db,mapper,new VideoCachePolicy(java.time.Duration.ofHours(1),java.time.Duration.ofDays(1),2));assertNull(expiring.get("key"));
     }
+    @Test void databaseCacheStoresThumbnailsAlongsideFactsWithoutChangingTheFactsContract(){
+        var db=mock(JdbcTemplate.class);
+        var mapper=new ObjectMapper().findAndRegisterModules();
+        var cache=new VideoContentCache(db,mapper);
+        var facts=new VideoContent.Facts("video-content-v1",1001,"version",0,3000,"三秒画面",List.of(),"","SAMPLED_FRAMES",List.of(1000L),"vision",Instant.now());
+        var thumbnails=List.of(new VideoContent.Frame(1000,"/9j/"));
+        cache.put("entry",facts,thumbnails);
+        var payload=org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(db).update(startsWith("INSERT INTO agent_video_content_cache"),eq("entry"),payload.capture(),isNull());
+        when(db.queryForList(anyString(),eq(String.class),eq("entry"))).thenReturn(List.of(payload.getValue()));
+        var restored=new VideoContentCache(db,mapper);
+        assertEquals(facts,restored.get("entry"));
+        assertEquals(thumbnails,restored.thumbnails("entry"));
+    }
+
     @Test void slowDatabaseReadDoesNotSerializeOtherKeys() throws Exception {
         var db = mock(JdbcTemplate.class); var entered = new CountDownLatch(1); var release = new CountDownLatch(1);
         when(db.queryForList(anyString(), eq(String.class), eq("slow"))).thenAnswer(call -> {

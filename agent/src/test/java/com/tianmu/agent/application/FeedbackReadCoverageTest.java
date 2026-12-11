@@ -53,4 +53,39 @@ class FeedbackReadCoverageTest {
         assertTrue(report.analysis().reportRequired());
         assertDoesNotThrow(()->AnalysisExecutionPolicy.requireTopicsRead(report,List.of(evidence),List.of()));
     }
+    @Test void quickChatAllowsTargetedSearchOrOriginalsReadWithoutTopicsPaging(){
+        assertEquals(com.tianmu.agent.feedback.FeedbackCompression.QUICK_CHAT_VERSION,evidence.feedback().request().rulesVersion());
+        var first=page(evidence.id(),"topics",0,10,false);
+        var search=new ToolExchange(new ToolCall("search_feedback",Map.of("result_id",evidence.id(),"query","咸蛋黄")),
+                new ToolResult("search_feedback",Map.of("query","咸蛋黄","matches",List.of(),"complete",true),evidence.id()));
+        var originals=new ToolExchange(new ToolCall("read_result",Map.of("result_id",evidence.id(),"section","originals","topic_id","w:T1","offset",0)),
+                new ToolResult("read_result",Map.of("originals",List.of(),"next_offset",0,"complete",true),evidence.id()));
+        var failedSearch=new ToolExchange(new ToolCall("search_feedback",Map.of("result_id",evidence.id(),"query","咸蛋黄")),
+                new ToolResult("search_feedback",Map.of("error_code","INVALID_ARGUMENTS"),evidence.id()));
+        var otherSearch=new ToolExchange(new ToolCall("search_feedback",Map.of("result_id","ev_other","query","咸蛋黄")),
+                new ToolResult("search_feedback",Map.of("matches",List.of()),"ev_other"));
+
+        rejected(List.of(first));
+        accepted(List.of(search));
+        accepted(List.of(originals));
+        rejected(List.of(failedSearch));
+        rejected(List.of(otherSearch));
+        rejected(List.of(first,failedSearch));
+        rejected(List.of(first,otherSearch));
+        accepted(List.of(first,search));
+        accepted(List.of(first,originals));
+
+        var legacyReq=new FeedbackAnalysis.Request(evidence.feedback().request().query(),evidence.feedback().request().sources(),
+                evidence.feedback().request().grounding(),null,null,"feedback-analysis-v1");
+        var legacyEvidence=new Evidence("ev_legacy",evidence.runId(),evidence.owner(),null,null,null,null,null,
+                new FeedbackAnalysis.Binding(evidence.feedback().jobId(),legacyReq,evidence.feedback().counts(),
+                        evidence.feedback().dataAsOf(),evidence.feedback().snapshotHash(),evidence.feedback().model(),evidence.feedback().policyHash()));
+        var legacyFirst=page(legacyEvidence.id(),"topics",0,10,false);
+        var legacySearch=new ToolExchange(new ToolCall("search_feedback",Map.of("result_id",legacyEvidence.id(),"query","咸蛋黄")),
+                new ToolResult("search_feedback",Map.of("matches",List.of()),legacyEvidence.id()));
+        assertEquals("INVALID_EVIDENCE",assertThrows(AgentException.class,
+                ()->AnalysisExecutionPolicy.requireTopicsRead(spec,List.of(legacyEvidence),List.of(legacySearch))).code());
+        assertEquals("INVALID_EVIDENCE",assertThrows(AgentException.class,
+                ()->AnalysisExecutionPolicy.requireTopicsRead(spec,List.of(legacyEvidence),List.of(legacyFirst,legacySearch))).code());
+    }
 }

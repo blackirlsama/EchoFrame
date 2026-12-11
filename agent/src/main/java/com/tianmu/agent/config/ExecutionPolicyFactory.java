@@ -18,6 +18,8 @@ public final class ExecutionPolicyFactory {
     private final com.tianmu.agent.feedback.FeedbackPolicy feedback;
     private final com.tianmu.agent.application.TaskAssembler tasks;
     private final com.tianmu.agent.preparation.PreparationModelPort models;
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.tianmu.agent.video.VideoSamplingPolicy sampling = com.tianmu.agent.video.VideoSamplingPolicy.defaults();
     public ExecutionPolicyFactory(PolicySnapshotProperties writer,LoopPolicy loop,ContextPolicy context,PreparationPolicy preparation,com.tianmu.agent.feedback.FeedbackPolicy feedback) {
         this(writer,loop,context,preparation,feedback,new com.tianmu.agent.application.TaskAssembler(new com.tianmu.agent.skill.SkillCatalog(),new com.tianmu.agent.prompt.PromptCatalog(),new com.tianmu.agent.tool.ToolCatalog()),null);
     }
@@ -36,9 +38,10 @@ public final class ExecutionPolicyFactory {
         return new ExecutionPolicySnapshot("1","agent-execution-v1",null,acceptedAt,deadline,deadline,"PREPARATION",
             new ExecutionPolicySnapshot.Foreground(loop.maxModelCalls(),loop.maxTokens(),loop.tokenReservation(),loop.maxTurns(),loop.maxTurns(),loop.consecutiveToolFailures(),loop.finalizeEnabled(),"analysis-turns-v1"),
             new ExecutionPolicySnapshot.Timeouts(loop.modelTimeout().toMillis(),loop.toolTimeout().toMillis(),loop.finalizeTimeout().toMillis(),120000,
-                preparation.faqTimeout().toMillis(),preparation.understandingTimeout().toMillis(),preparation.emotionTimeout().toMillis(),preparation.intentTimeout().toMillis(),preparation.deterministicRouting(),preparation.emotionEnabled()),
+                preparation.faqTimeout().toMillis(),preparation.understandingTimeout().toMillis(),preparation.emotionTimeout().toMillis(),preparation.intentTimeout().toMillis(),preparation.deterministicRouting(),preparation.emotionEnabled(),preparation.reportRuleRouting()?Boolean.TRUE:null),
             new ExecutionPolicySnapshot.Context(context.maxInputBytes(),context.maxHistoryBytes(),context.recentMaxMessages(),context.recentMaxBytes(),"1.0",
-                    projection,"slots-v1"),
+                    projection,"slots-v1",new com.tianmu.agent.core.VideoContent.Sampling(
+                            com.tianmu.agent.core.VideoContent.Sampling.DURATION_BANDS, sampling.shortFrames(), sampling.mediumFrames())),
             new ExecutionPolicySnapshot.Business(feedback.timeout().toMillis(),"conditions-v1","completion-v1",tasks==null?Map.of():tasks.resourceVersions()),
             model==null?new ExecutionPolicySnapshot.Model("host-default","host-default","host-v1","chat-native-v1",preparationRevision):
                 new ExecutionPolicySnapshot.Model(model.id(),model.model(),model.revision(),"chat-native-v1",preparationRevision)).signed();

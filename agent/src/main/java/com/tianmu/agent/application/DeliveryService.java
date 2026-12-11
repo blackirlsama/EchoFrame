@@ -2,6 +2,7 @@ package com.tianmu.agent.application;
 
 import com.tianmu.agent.core.AgentException;
 import com.tianmu.agent.core.StopReason;
+import com.tianmu.agent.feedback.FeedbackChatSummary;
 import com.tianmu.agent.core.AgentTypes.*;
 import com.tianmu.agent.core.PreparationTypes.FaqAnswer;
 import com.tianmu.agent.harness.RuntimeHarness;
@@ -15,6 +16,7 @@ import java.util.*;
 public class DeliveryService implements com.tianmu.agent.runtime.spi.ResponseDelivery {
     private final RuntimeHarness harness;
     @org.springframework.beans.factory.annotation.Autowired(required=false) private TranscriptChatService transcriptChat;
+    @org.springframework.beans.factory.annotation.Autowired(required=false) private com.tianmu.agent.feedback.FeedbackPreparationService feedbackPreparation;
     @org.springframework.beans.factory.annotation.Autowired private com.tianmu.agent.runtime.spi.CompletionEvaluator completion=new BusinessCompletionEvaluator();
     public DeliveryService(RuntimeHarness harness) { this.harness = harness; }
     /** Host-created acknowledgement after a durable application receipt; no model claim. */
@@ -75,37 +77,88 @@ public class DeliveryService implements com.tianmu.agent.runtime.spi.ResponseDel
             throw new AgentException("DRAFT_REQUIRED", "请先生成可确认的互动草稿。");
         if (run.task() != null && run.task().specification().analysis()==null && Set.of("danmaku.report","audience.report").contains(run.task().specification().type()) && reason != StopReason.TOOL_DELIVERY)
             throw new AgentException("REPORT_REQUIRED", "Create the requested report before delivering an answer");
+        boolean toolAnswer=reason==StopReason.TOOL_DELIVERY && raw!=null;
+        boolean userOnly = raw != null && raw.userOnlyText();
+        if(userOnly && !toolAnswer)throw new AgentException("INVALID_ANSWER","User-only text requires host delivery");
+        var emptyMaterials = !toolAnswer ? Optional.<Evidence>empty() : FeedbackMaterialEvidence.empty(run.task(),
+                run.execution().exchanges(), run.execution().artifactEvidence(), run.execution().evidence().snapshot())
+                .filter(item -> FeedbackMaterialEvidence.matches(run.task(),raw,item,run.execution().evidence().snapshot()));
+        boolean emptyReport=toolAnswer
+                && run.execution().observations().stream().filter(FeedbackChatSummary::isEmptyReceipt)
+                .anyMatch(receipt -> FeedbackChatSummary.answer(receipt.tool(),receipt.data(),receipt.evidenceId()).equals(raw)
+                        && !run.execution().hasReport(receipt.evidenceId())
+                        && Optional.ofNullable(run.execution().evidence().get(receipt.evidenceId()))
+                                .map(Evidence::feedback).isPresent());
+        boolean emptyFeedback = emptyReport || emptyMaterials.isPresent();
         harness.stage(run, "agent.deliver", HookPoint.PRE_DELIVER, HookPoint.POST_DELIVER,
                 Map.of("answer.evidence_count", raw == null ? 0 : raw.evidenceIds().size()), () -> {
-            com.tianmu.agent.harness.trace.TraceDetails.input(raw);
-            Answer answer = harness.transform(run, TransformPoint.ANSWER, raw);
-            if (answer != null && answer.text() != null)
+            com.tianmu.agent.harness.trace.TraceDetails.input(userOnly ? Map.of("text",raw.modelText()) : raw);
+            Answer answer = emptyFeedback || userOnly ? raw : harness.transform(run, TransformPoint.ANSWER, raw);
+            if (!userOnly && answer != null && answer.text() != null)
                 answer = new Answer(MemoryReceiptRequirement.withoutUnconfirmedClaims(answer.text()), answer.evidenceIds());
             if (run.task()!=null && run.task().specification().analysis()!=null && run.task().specification().analysis().reportRequired()
-                    && (answer==null || answer.evidenceIds().stream().noneMatch(run.execution()::hasReport)))
+                    && !emptyFeedback && (answer==null || answer.evidenceIds().stream().noneMatch(run.execution()::hasReport)))
                 throw new AgentException("REPORT_REQUIRED", "No persisted report artifact exists for the delivered evidence");
             if (reason == StopReason.FINALIZED_ANSWER) answer = new Answer("【轮次已达上限，仅基于已获取证据收尾】\n" + answer.text(), answer.evidenceIds());
+            String nudge = quickChatReportNudge(run, answer, emptyFeedback, !emptyMaterials.isEmpty(), userOnly, reason);
+            if (!nudge.isEmpty()) answer = new Answer(answer.text() + nudge, answer.evidenceIds());
+            String boundary = com.tianmu.agent.preparation.AnalysisSourceSelection.mixedBoundaryNotice(run.message);
+            if (!boundary.isEmpty() && answer != null && answer.text() != null && !answer.text().contains(boundary))
+                answer = new Answer(boundary + "\n\n" + answer.text(), answer.evidenceIds());
             validateAnswer(answer, run);
             EvidenceCompletionRequirement.requireGroupedReferences(answer,run.execution().exchanges());
             if (VideoAnswerBoundary.isVideo(run)) VideoAnswerBoundary.verifyVisibleText(answer.text());
             // Notes are derived from validated, owned evidence rather than model-generated metadata.
             List<Evidence> evidence = answer.evidenceIds().stream().distinct().map(id -> run.execution().evidence().get(id)).toList();
-            if (run.task() != null) {
-                AnalysisExecutionPolicy.requireComplete(run.task().specification(), evidence);
+            if (run.task() != null && emptyMaterials.isEmpty()) {
+                AnalysisExecutionPolicy.requireComplete(run.task().specification(), evidence, run.execution().exchanges(), run.execution().artifactEvidence());
                 AnalysisExecutionPolicy.requireTopicsRead(run.task().specification(), evidence, run.execution().exchanges());
             }
             if(run.task()!=null && run.task().specification().typed() instanceof com.tianmu.agent.core.TaskConditions.Transcript && transcriptChat==null)
                 throw new AgentException("CONTENT_RESULT_UNAVAILABLE","Transcript authority is disabled; restart after restoring its policy");
             if(transcriptChat!=null)transcriptChat.verifyDelivery(run,answer);
-            List<AnswerNote> notes = EvidencePresentation.notes(evidence);
-            answer = new Answer(answer.text(), answer.evidenceIds(), notes);
+            List<AnswerNote> notes = emptyFeedback?EvidencePresentation.notes(evidence.stream().filter(e->e.videoContent()!=null).toList()):EvidencePresentation.notes(evidence);
+            answer = new Answer(answer.text(), answer.evidenceIds(), notes, userOnly);
             run.checkpoint();
             run.verifyMemory();
             verifyContentTerminal(run);
+            if (emptyMaterials.isPresent()) {
+                if (feedbackPreparation == null) throw new AgentException("INVALID_EVIDENCE", "Feedback material verification unavailable");
+                var facts = emptyMaterials.get().lookup().data();
+                var verified=Boolean.TRUE.equals(facts.get("screened_before_vision"))
+                        ? feedbackPreparation.verifyEmptyScreening(run.id,run.owner,run.task().specification(),facts.get("job_id"),run.callControl())
+                        : feedbackPreparation.verifyEmptyMaterials(run.id,run.owner,run.task().specification(),facts.get("job_id"),facts.get("snapshot_hash"),run.callControl());
+                var counts=com.tianmu.agent.core.LookupFacts.normalize(FeedbackChatSummary.emptyCounts(verified.raw()));
+                if (!verified.snapshotHash().equals(facts.get("snapshot_hash")) || !facts.entrySet().containsAll(counts.entrySet()))
+                    throw new AgentException("INVALID_EVIDENCE","Empty feedback counts differ from the verified export");
+            }
             run.succeed(reservation, answer, reason);
             return answer;
         });
     }
+    static final String QUICK_CHAT_REPORT_NUDGE =
+            "\n\n如果需要我把这条视频这段时间大家的全部原话、核心观点和画面对照整理成一份完整（或专题）观众反馈报告，直接回复「帮我生成报告」就行。";
+
+    private static String quickChatReportNudge(RunState run, Answer answer, boolean emptyFeedback,
+                                               boolean emptyMaterials, boolean userOnly, StopReason reason) {
+        if (userOnly || emptyFeedback || emptyMaterials || reason == StopReason.FINALIZED_ANSWER) return "";
+        if (run.task() == null || run.task().specification() == null) return "";
+        var spec = run.task().specification();
+        if (!Set.of("audience.report", "comments.analysis", "danmaku.overview").contains(spec.type())) return "";
+        var reading = spec.reading();
+        if (reading == null || reading.reportRequired()) return "";
+        if (com.tianmu.agent.preparation.AnalysisSourceSelection.explicitlyDeclinesReport(run.message)
+                || com.tianmu.agent.preparation.AnalysisSourceSelection.explicitlyDeclinesReport(run.query())) {
+            return "";
+        }
+        if (answer == null || answer.text() == null || answer.text().isBlank()) return "";
+        if (answer.evidenceIds().stream().anyMatch(run.execution()::hasReport)) return "";
+        String text = answer.text();
+        if (text.contains("帮你生成报告") || text.contains("帮我生成报告") || text.contains("整理成报告")) return "";
+        if (text.length() + QUICK_CHAT_REPORT_NUDGE.length() > 8000) return "";
+        return QUICK_CHAT_REPORT_NUDGE;
+    }
+
     private void validateAnswer(Answer answer, RunState run) {
         boolean conversation = run.task() != null && "conversation".equals(run.task().specification().type());
         if (answer == null || answer.text() == null || answer.text().isBlank() || answer.text().length() > 8000

@@ -12,7 +12,7 @@ import okhttp3.OkHttpClient;
 
 /** Private objects in the existing MinIO instance; public URLs never enter Agent responses. */
 public final class MinioObjectStore implements ObjectStore {
-    private static final int MAX_BYTES = 1048576;
+    private static final int MAX_BYTES = MAX_OBJECT_BYTES;
     private final MinioClient client;
     private final String bucket;
     private final String prefix;

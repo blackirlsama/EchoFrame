@@ -4,7 +4,24 @@ import java.text.Normalizer;
 
 /** Conservative screening of pure cheers; substantive text around cheers is retained. */
 final class FeedbackTextQuality {
+    private static final java.util.regex.Pattern NON_SUBSTANTIVE_MARKUP=java.util.regex.Pattern.compile(
+            "\\[[^\\[\\]\\s]{1,30}\\]|回复\\s*[@＠][^:：\\r\\n]{1,80}[:：]|[@＠][\\p{L}\\p{N}_-]+");
     private FeedbackTextQuality() {}
+    static long effectiveChars(String text,int limit){
+        return NON_SUBSTANTIVE_MARKUP.matcher(text).replaceAll("").codePoints().filter(Character::isLetterOrDigit).limit(limit).count();
+    }
+    static String normalized(String text){
+        return Normalizer.normalize(text,Normalizer.Form.NFKC).replaceAll("[\\p{Z}\\s]+"," ").strip();
+    }
+    static String exclusion(String clean,boolean author,int minimum){
+        if(author)return "AUTHOR_CONTEXT";
+        if(clean.isEmpty())return "EMPTY";
+        if(clean.matches("^(?:@[^@\\s]+\\s*)+$"))return "MENTION_ONLY";
+        String substantive=clean.replaceAll("\\[[^\\[\\]\\s]{1,30}\\]","").strip();
+        if(substantive.codePoints().noneMatch(Character::isLetterOrDigit))return "EMOJI_ONLY";
+        if(lowInformation(substantive))return "LOW_INFORMATION";
+        return clean.codePoints().filter(Character::isLetterOrDigit).count()<minimum?"SHORT_TEXT":null;
+    }
     static boolean lowInformation(String text) {
         String value=Normalizer.normalize(text,Normalizer.Form.NFKC)
                 .replaceAll("\\[[^\\[\\]\\s]{1,30}\\]", "")

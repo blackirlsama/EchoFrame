@@ -46,6 +46,9 @@ agent:
     enabled: ${AGENT_COMPACTION_ENABLED:true}
     trigger-bytes: ${AGENT_COMPACTION_TRIGGER_BYTES:5632}
   video:
+    initial-sampling:
+      short-frames: ${AGENT_VIDEO_INITIAL_SHORT_FRAMES:6}
+      medium-frames: ${AGENT_VIDEO_INITIAL_MEDIUM_FRAMES:8}
     cache:
       memory-ttl: ${VIDEO_CACHE_MEMORY_TTL:1h}
       retention: ${VIDEO_CACHE_RETENTION:0s}
@@ -137,6 +140,7 @@ agent:
   preparation:
     deterministic-routing: ${AGENT_PREPARATION_RULE_ONLY:false}
     emotion-enabled: ${AGENT_PREPARATION_EMOTION_ENABLED:true}
+    report-rule-routing: ${AGENT_PREPARATION_REPORT_RULE_ROUTING:true}
     faq-timeout: 300ms
     understanding-timeout: ${AGENT_PREPARATION_TIMEOUT:8s}
     intent-timeout: ${AGENT_PREPARATION_TIMEOUT:8s}

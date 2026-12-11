@@ -94,8 +94,11 @@ public final class MemoryFeedbackJobStore implements FeedbackJobStore {
         var j=get(id);var w=work.get(workId);String key=workId+":"+fence;
         if(j==null || !active(j.phase()) || w==null || !w.jobId().equals(id) || !w.state().equals("RUNNING") || w.fence()!=fence || reservations.containsKey(key))throw new AgentException("ANALYSIS_LEASE_LOST","Work is no longer owned");
         if(FeedbackCompression.RERANK_VERSION.equals(j.request().rulesVersion())){
-            if(!Instant.now().isBefore(w.leaseUntil()))throw new AgentException("ANALYSIS_LEASE_LOST","Confirmation work is no longer owned");
-            if(reservations.keySet().stream().anyMatch(k->k.startsWith(workId+":")))throw new AgentException("MODEL_DISPATCH_ALREADY_RESERVED","Analysis stage dispatch has already been reserved");
+            if(!Instant.now().isBefore(w.leaseUntil()) || !Instant.now().isBefore(j.deadline()))throw new AgentException("ANALYSIS_LEASE_LOST","Confirmation work is no longer owned");
+            long prior=reservations.keySet().stream().filter(k->k.startsWith(workId+":")).count();
+            if(prior>=2 || prior==1 && w.kind()==WorkKind.CLASSIFY
+                    && (w.attempts()!=2 || !available.containsKey(workId)))
+                throw new AgentException("MODEL_DISPATCH_ALREADY_RESERVED","Analysis stage dispatch has already been reserved");
         }
         if(estimate<1 || j.modelCalls()>=j.callLimit() || estimate>j.tokenLimit()-j.chargedTokens())throw new AgentException("MODEL_TOKEN_BUDGET_EXCEEDED","Analysis budget exhausted");
         reservations.put(key,estimate);jobs.put(id,changed(j,j.phase(),null,j.snapshot(),j.video(),j.asset(),j.completedWork(),Math.addExact(j.chargedTokens(),estimate),j.modelCalls()+1));return estimate;

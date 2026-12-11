@@ -16,6 +16,9 @@ import java.io.*;
 
 /** Single shared credential, independently selected model IDs; no prompt/body/header logging or implicit retries. */
 public final class DeepSeekClient {
+    static final int FEEDBACK_CONFIRMATION_INPUT_BYTES=16_384;
+    static final int FEEDBACK_CONFIRMATION_MAX_INPUT_BYTES=49_152;
+    static final int FEEDBACK_WRITING_MAX_INPUT_BYTES=49_152;
     private final DeepSeekProperties config;
     private final ObjectMapper mapper;
     private final com.tianmu.agent.evaluation.admission.ProviderHttpTransport http;
@@ -109,7 +112,7 @@ public final class DeepSeekClient {
         return complete(model,messages,maxTokens,control,external,nativeTools,requiredTool,false);
     }
     public JsonNode completeFeedbackOnce(String model,List<? extends Map<String,?>> messages,CallControl control) {
-        return complete(model,messages,1024,control,true,null,null,true,16384);
+        return complete(model,messages,1024,control,true,null,null,true,FEEDBACK_CONFIRMATION_MAX_INPUT_BYTES);
     }
     public JsonNode completeFeedbackDirect(String model,List<? extends Map<String,?>> messages,CallControl control) {
         return complete(model,messages,2048,control,true,null,null,true,65536);
@@ -313,21 +316,96 @@ public final class DeepSeekClient {
     private JsonNode responseObject(String content) throws com.fasterxml.jackson.core.JsonProcessingException {
         try { return mapper.readTree(content); }
         catch (com.fasterxml.jackson.core.JsonProcessingException original) {
-            // Only redundant closing root braces can be removed. All values and duplicate-key checks remain intact.
-            String candidate=content.stripTrailing();
-            for(int i=0;i<2 && candidate.endsWith("}");i++) {
-                candidate=candidate.substring(0,candidate.length()-1).stripTrailing();
+            String base = stripCodeFence(content);
+            if (!base.equals(content)) {
                 try {
-                    JsonNode parsed=mapper.readTree(candidate);
-                    if(parsed!=null && parsed.isObject()) {
-                        TraceAttributes.apply(Span.current(),Map.of("model.response_repaired",true));
+                    JsonNode parsed = mapper.readTree(base);
+                    if (parsed != null && parsed.isObject()) {
+                        TraceAttributes.apply(Span.current(), Map.of("model.response_repaired", true));
                         return parsed;
                     }
-                } catch(com.fasterxml.jackson.core.JsonProcessingException ignored) {}
+                } catch (com.fasterxml.jackson.core.JsonProcessingException ignored) {}
             }
-            TraceAttributes.apply(Span.current(),Map.of("model.validation_error",original.getClass().getSimpleName()));
+            // Only redundant closing root braces or unescaped inner string quotes are repaired. All values and duplicate-key checks remain intact.
+            String candidate = base.stripTrailing();
+            for (int i = 0; i <= 2; i++) {
+                if (i > 0) {
+                    if (!candidate.endsWith("}")) break;
+                    candidate = candidate.substring(0, candidate.length() - 1).stripTrailing();
+                    try {
+                        JsonNode parsed = mapper.readTree(candidate);
+                        if (parsed != null && parsed.isObject()) {
+                            TraceAttributes.apply(Span.current(), Map.of("model.response_repaired", true));
+                            return parsed;
+                        }
+                    } catch (com.fasterxml.jackson.core.JsonProcessingException ignored) {}
+                }
+                String quoted = repairInnerQuotes(candidate);
+                if (!quoted.equals(candidate)) {
+                    try {
+                        JsonNode parsed = mapper.readTree(quoted);
+                        if (parsed != null && parsed.isObject()) {
+                            TraceAttributes.apply(Span.current(), Map.of("model.response_repaired", true));
+                            return parsed;
+                        }
+                    } catch (com.fasterxml.jackson.core.JsonProcessingException ignored) {}
+                }
+            }
+            TraceAttributes.apply(Span.current(), Map.of("model.validation_error", original.getClass().getSimpleName()));
             throw original;
         }
+    }
+    private static String stripCodeFence(String raw) {
+        String content = raw == null ? "" : raw.strip();
+        if (content.startsWith("```json") && content.endsWith("```")) {
+            return content.substring(7, content.length() - 3).strip();
+        }
+        if (content.startsWith("```") && content.endsWith("```")) {
+            return content.substring(3, content.length() - 3).strip();
+        }
+        return content;
+    }
+    private static String repairInnerQuotes(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        StringBuilder out = new StringBuilder(raw.length() + 16);
+        boolean inString = false;
+        boolean escaped = false;
+        for (int i = 0; i < raw.length(); i++) {
+            char ch = raw.charAt(i);
+            if (escaped) {
+                out.append(ch);
+                escaped = false;
+                continue;
+            }
+            if (inString && ch == '\\') {
+                out.append(ch);
+                escaped = true;
+                continue;
+            }
+            if (ch == '"') {
+                if (!inString) {
+                    inString = true;
+                    out.append(ch);
+                } else {
+                    int j = i + 1;
+                    while (j < raw.length()) {
+                        char ws = raw.charAt(j);
+                        if (ws != ' ' && ws != '\t' && ws != '\r' && ws != '\n') break;
+                        j++;
+                    }
+                    char next = j < raw.length() ? raw.charAt(j) : '\0';
+                    if (j >= raw.length() || next == ':' || next == ',' || next == '}' || next == ']') {
+                        inString = false;
+                        out.append(ch);
+                    } else {
+                        out.append("\\\"");
+                    }
+                }
+                continue;
+            }
+            out.append(ch);
+        }
+        return out.toString();
     }
     private static final ScheduledExecutorService STREAM_DEADLINES=Executors.newSingleThreadScheduledExecutor(r->{Thread t=new Thread(r,"model-stream-deadlines");t.setDaemon(true);return t;});
     private void correctionAttempt(){if("REQUESTED".equals(com.tianmu.agent.harness.trace.TraceModelCall.identity().get("correction.state")))TraceAttributes.apply(Span.current(),Map.of("correction.state","ATTEMPTED","correction.attempted",true));}

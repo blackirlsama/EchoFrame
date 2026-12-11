@@ -137,6 +137,12 @@ final class RemoteBusinessAdapter implements com.tianmu.agent.video.content.Cont
                     String code = json.readTree(response.body()).path("code").asText();
                     if (Set.of("INVALID_DRAFT","DRAFT_CONFLICT").contains(code)) throw new AgentException(code,"请检查草稿内容与时间。");
                 }
+                if (response.statusCode()!=200 && (path.startsWith("/internal/agent/video-source?")
+                        || path.startsWith("/internal/agent/video-content-media?") || path.startsWith("/internal/agent/video-content-frame?"))) {
+                    String code=json.readTree(response.body()).path("code").asText();
+                    if(com.tianmu.agent.application.FeedbackRequestRecovery.missingVideo(code))
+                        throw new AgentException(code,"Video materials unavailable");
+                }
                 if (response.statusCode() == 422) {
                     String code = json.readTree(response.body()).path("code").asText();
                     if (Set.of("FULL_ANALYSIS_TOO_LARGE", "COMMENT_CONTEXT_TOO_DEEP", "INVALID_COMMENT_CONTEXT").contains(code))
@@ -196,8 +202,15 @@ final class RemoteBusinessAdapter implements com.tianmu.agent.video.content.Cont
         AccessScope current = forCreate(credential,message,reply);
         Set<Long> required = new HashSet<>(current.readableVideoIds());
         if (page!=null) required.add(Long.parseLong(page.videoId()));
-        if(!DanmakuTarget.matcher(message).find())com.tianmu.agent.preparation.VideoDiscovery.request(message,LocalDate.now(ZoneId.of("Asia/Shanghai")))
-                .ifPresent(q->{var matches=search(q,current,null);if(!matches.hasMore() && matches.items().size()==1)required.add(Long.parseLong(matches.items().get(0).videoId()));});
+        var selected=reply==null || session==null?Optional.<Long>empty()
+                :repositories.getObject().reportClarificationVideo(reply,session,current,message);
+        selected.ifPresent(required::add);
+        if(selected.isEmpty() && !DanmakuTarget.matcher(message).find()){
+            var title=reply==null || session==null?Optional.<String>empty():repositories.getObject().reportClarificationTitle(reply,session,current,message);
+            var discovery=title.map(value->new com.tianmu.agent.query.VideoSearchPort.Search(value,null,null,0,2))
+                    .or(()->com.tianmu.agent.preparation.VideoDiscovery.request(message,LocalDate.now(ZoneId.of("Asia/Shanghai"))));
+            discovery.ifPresent(q->{var matches=search(q,current,null);if(!matches.hasMore() && matches.items().size()==1)required.add(Long.parseLong(matches.items().get(0).videoId()));});
+        }
         AccessScope explicit = grant(current,required,true);
         if (session == null) return explicit;
         Set<Long> history = repositories.getObject().resourcesForSession(session,current,Long.MAX_VALUE);
@@ -207,9 +220,7 @@ final class RemoteBusinessAdapter implements com.tianmu.agent.video.content.Cont
     }
     @Override public com.tianmu.agent.query.VideoPagePort.Page reportPage(long videoId,AccessScope scope) {
         if (!scope.readableVideoIds().contains(videoId)) throw new AgentException("FORBIDDEN","Current page outside scope");
-        JsonNode data=request("GET","/internal/agent/video-context?videoId="+videoId+"&includeCover=true",credentials.token(scope.authorizationRef()),null,null,524288,Math.max(config.timeoutMillis(),15000));
-        try{return json.treeToValue(data,com.tianmu.agent.query.VideoPagePort.Page.class);}
-        catch(Exception e){throw new AgentException("BUSINESS_UNAVAILABLE","Invalid report metadata");}
+        return page(videoId,scope);
     }
     @Override public com.tianmu.agent.query.VideoPagePort.Page page(long videoId,AccessScope scope) {
         if (!scope.readableVideoIds().contains(videoId)) throw new AgentException("FORBIDDEN","Current page outside scope");
@@ -282,11 +293,31 @@ final class RemoteBusinessAdapter implements com.tianmu.agent.video.content.Cont
         catch (Exception e) { throw new AgentException("INVALID_EVIDENCE", "Video metadata schema mismatch"); }
     }
     @Override public com.tianmu.agent.core.VideoContent.Media media(long videoId, String version, long startMs, long endMs, AccessScope scope, CallControl control) {
+        return media(videoId, version, startMs, endMs, VideoContent.Sampling.MAX_FRAMES, scope, control);
+    }
+
+    @Override public VideoContent.Media media(long videoId, String version, long startMs, long endMs, int maxFrames,
+            AccessScope scope, CallControl control) {
         if (!scope.readableVideoIds().contains(videoId) || !version.matches("[a-f0-9]{64}")) throw new AgentException("FORBIDDEN", "Video outside scope");
-        JsonNode result = request("GET", "/internal/agent/video-content-media?videoId=" + videoId + "&version=" + version + "&startMs=" + startMs + "&endMs=" + endMs,
+        if (maxFrames < 1 || maxFrames > VideoContent.Sampling.MAX_FRAMES)
+            throw new AgentException("INVALID_ARGUMENTS", "Invalid video frame limit");
+        JsonNode result = request("GET", "/internal/agent/video-content-media?videoId=" + videoId + "&version=" + version + "&startMs=" + startMs + "&endMs=" + endMs + "&maxFrames=" + maxFrames,
                 credentials.token(scope.authorizationRef()), null, control, 8_000_000, 60_000);
         try { return json.treeToValue(result, com.tianmu.agent.core.VideoContent.Media.class); }
         catch (Exception e) { throw new AgentException("INVALID_EVIDENCE", "Video media schema mismatch"); }
+    }
+
+    @Override public VideoContent.Frame exactFrame(long videoId, String version, long atMs, AccessScope scope, CallControl control) {
+        if (!scope.readableVideoIds().contains(videoId) || !version.matches("[a-f0-9]{64}")) throw new AgentException("FORBIDDEN", "Video outside scope");
+        JsonNode result = request("GET", "/internal/agent/video-content-frame?videoId=" + videoId + "&version=" + version + "&atMs=" + atMs,
+                credentials.token(scope.authorizationRef()), null, control, 140_000, 60_000);
+        try {
+            var frame = json.treeToValue(result, VideoContent.Frame.class);
+            if (frame.atMs() == atMs) return frame;
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new AgentException("INVALID_EVIDENCE", "Video frame schema mismatch");
+        }
+        throw new AgentException("INVALID_EVIDENCE", "Video frame timestamp mismatch");
     }
 
 }

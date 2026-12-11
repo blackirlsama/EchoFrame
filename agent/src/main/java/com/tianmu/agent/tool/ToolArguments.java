@@ -32,7 +32,8 @@ public final class ToolArguments {
         OBJECT("Use a JSON object with the declared fields."),
         EVIDENCE_MIXED("Use either evidence_id alone or the per-source evidence ids, never both."),
         EVIDENCE_REQUIRED("Provide the evidence ids for the sources selected for this task."),
-        EVIDENCE_SELECTION("Provide exactly the evidence ids for the sources selected for this task.");
+        EVIDENCE_SELECTION("Provide exactly the evidence ids for the sources selected for this task."),
+        SKILL_RESOURCE("Use a resource name declared by this skill, or omit resource to load its instructions.");
         private final String hint;
         Problem(String hint) { this.hint=hint; }
         public String hint() { return hint; }

@@ -154,7 +154,29 @@ class MysqlStorageIntegrationTest {
         var resumed=repository.create(reply,owner,original.sessionId,UUID.randomUUID().toString(),original.id,null).run();sessions.add(resumed.sessionId);
         var spec=com.tianmu.agent.preparation.TaskMeaning.defaults().resolve(resumed.query(),resumed.businessDate,resumed.createdAt);
         assertEquals("audience.report",spec.type());assertEquals(Set.of(com.tianmu.agent.core.AnalysisContract.Source.COMMENT,com.tianmu.agent.core.AnalysisContract.Source.DANMAKU),spec.reading().sources());
-        assertEquals(day.minusDays(3).atStartOfDay().toString(),spec.conditions().get("start"));assertEquals(day.minusDays(1).atStartOfDay().toString(),spec.conditions().get("end"));resumed.cancel();
+        assertEquals(day.minusDays(3).atStartOfDay().toString(),spec.conditions().get("start"));assertEquals(day.atStartOfDay().toString(),spec.conditions().get("end"));resumed.cancel();
+    }
+    @Test void reportClarificationResumesATitleWithOrWithoutAnExplicitTime() {
+        String title="佳能 R5 Mark II";
+        for(String reply:List.of(title,title+" 过去两周")){
+            var first=create("帮我把这个做成一份观众反馈报告");
+            first.start();first.clarify("请补充视频");
+            var other=new AccessScope(owner.tenantId(),"other-user",owner.videoIds());
+            assertEquals("RUN_NOT_FOUND",assertThrows(AgentException.class,
+                    ()->repository.reportClarificationTitle(first.id,first.sessionId,other,reply)).code());
+            assertEquals(Optional.of(title),repository.reportClarificationTitle(first.id,first.sessionId,owner,reply));
+            assertTrue(repository.reportClarificationTitle(first.id,UUID.randomUUID(),owner,reply).isEmpty());
+            var next=repository.create(reply,owner,first.sessionId,UUID.randomUUID().toString(),first.id,null).run();
+            assertEquals(2,next.turnSeq);
+            assertEquals(reply,next.message);
+            assertEquals(title,com.tianmu.agent.preparation.VideoDiscovery.request(next.query(),next.businessDate).orElseThrow().query());
+            var resolved=com.tianmu.agent.preparation.TaskMeaning.defaults().resolve(next.query(),next.businessDate,next.createdAt,new RequestContext("1001"));
+            assertEquals("audience.report",resolved.type());
+            assertEquals(1001L,((Number)resolved.conditions().get("video_id")).longValue());
+            assertEquals(reply.equals(title)?DanmakuTypes.ALL_TIME_START.toString():
+                    next.createdAt.atZone(DanmakuTypes.ZONE).toLocalDateTime().withNano(0).minusWeeks(2).toString(),resolved.conditions().get("start"));
+            next.cancel();
+        }
     }
     @Test void pinnedModelAndStreamingEventsSurviveReload() {
         var choice=new com.tianmu.agent.model.RuntimeModelCatalog.Choice("fast","Fast","compatible-chat","v1");
@@ -241,6 +263,29 @@ class MysqlStorageIntegrationTest {
         assertEquals("MODEL_DISPATCH_ALREADY_RESERVED",assertThrows(AgentException.class,
                 ()->jobs.reserve(job.id(),reclaimed.id(),reclaimed.fence(),8192)).code());
         assertEquals(1,jobs.get(job.id()).modelCalls());
+    }
+    @Test void confirmationReservesAgainOnlyAfterARecordedRetry(){
+        var run=create("定题补试");
+        var jobs=new MysqlFeedbackJobStore(source,mapper,repository::verifyReady);
+        var now=Instant.now();
+        var today=LocalDate.now();
+        var request=new FeedbackAnalysis.Request(new DanmakuTypes.Query(1001,today.minusDays(1).atStartOfDay(),today.atStartOfDay()),
+                Set.of(FeedbackAnalysis.Source.COMMENT),FeedbackAnalysis.Grounding.FEEDBACK_ONLY,null,null,
+                com.tianmu.agent.feedback.FeedbackCompression.RERANK_VERSION);
+        var job=jobs.create(new com.tianmu.agent.feedback.FeedbackJobStore.Job(UUID.randomUUID(),run.id,owner,request,
+                FeedbackAnalysis.Phase.QUEUED,now,now.plusSeconds(120),30000,4,0,0,"fixture","hash",null,null,null,null,0,0));
+        var input=new FeedbackAnalysis.Blob("fb_"+"2".repeat(32)+".json",2,"0".repeat(64));
+        var snapshot=new FeedbackAnalysis.Snapshot("feedback-snapshot-v1",now,new FeedbackAnalysis.Counts(0,0,0,0,0),List.of(),"0".repeat(64));
+        assertTrue(jobs.initialize(job.id(),job.version(),snapshot,null,List.of(input)));
+        var first=jobs.claim(job.id(),Instant.now(),Duration.ofSeconds(30));
+        jobs.reserve(job.id(),first.id(),first.fence(),8192);
+        assertTrue(jobs.retry(first,"MODEL_CALL_TIMEOUT",now,2,input));
+        var second=jobs.claim(job.id(),Instant.now(),Duration.ofSeconds(30));
+        assertEquals(2,second.attempts());
+        jobs.reserve(job.id(),second.id(),second.fence(),8192);
+        assertFalse(jobs.retry(second,"MODEL_CALL_TIMEOUT",now,2));
+        assertNull(jobs.claim(job.id(),Instant.now(),Duration.ofSeconds(30)));
+        assertEquals(2,jobs.get(job.id()).modelCalls());
     }
     @Test void lookupAndSavedReportProvenanceSurviveReload(){
         var run=create("historical video report");run.start();
@@ -350,6 +395,21 @@ class MysqlStorageIntegrationTest {
         if (cache != null) cache.close(); if (source != null) source.close();
     }
     RunState create(String query) { RunState run = repository.create(query, owner, null, UUID.randomUUID().toString(), null).run(); sessions.add(run.sessionId); return run; }
+    @Test void userOnlyQuoteSurvivesRunReloadWithoutEnteringStoredConversationHistory(){
+        var run=create("翻出上一份报告里的原话");
+        run.start();
+        String quote="只在已授权运行结果中显示的留言原话";
+        var answer=new Answer(quote,List.of(),List.of(),true);
+        assertTrue(run.succeed(run.reserveFinalResponse(),answer,StopReason.TOOL_DELIVERY));
+        repository.close();
+        repository=new MysqlRunRepository(source,mapper,cache,new FileObjectStore(directory),Duration.ofSeconds(30),16);
+        assertEquals(answer,repository.load(run.id,owner).snapshot().answer());
+        var messages=repository.messages(run.sessionId,owner,Long.MAX_VALUE);
+        assertEquals(List.of(answer.modelText()),messages.stream().filter(m->m.role().equals("assistant"))
+                .map(MemoryTypes.Message::text).toList());
+        assertFalse(db.queryForList("SELECT content FROM agent_message WHERE run_id=?",String.class,run.id.toString())
+                .stream().anyMatch(content->content.contains(quote)));
+    }
     @Test void historySearchAndPagingTraverseDatabaseWindowsWithoutIncludingTheActiveTurn() {
         var first=create("needle-first");faq(first);
         for(int i=1;i<=26;i++) {

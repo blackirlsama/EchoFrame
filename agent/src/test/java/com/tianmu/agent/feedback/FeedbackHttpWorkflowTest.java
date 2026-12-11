@@ -24,6 +24,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @AutoConfigureMockMvc
 class FeedbackHttpWorkflowTest {
     @Autowired MockMvc mvc;@Autowired ObjectMapper json;@Autowired RunService runs;
+    @Autowired com.tianmu.agent.runtime.store.ConversationStore conversations;
     @MockBean ModelPort model;@MockBean FeedbackSnapshotPort source;
     @MockBean com.tianmu.agent.video.VideoAnalysisService video;
     @Autowired com.tianmu.agent.interaction.CreatorDraftStore drafts;
@@ -69,24 +70,145 @@ class FeedbackHttpWorkflowTest {
     }
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
-    void emptyFeedbackUsesTheSameServiceAndStillPersistsAReportIncludingSelectedVideo(boolean withVideo)throws Exception {
+    void emptyFeedbackUsesTheSameServiceAndDeliversText(boolean withVideo)throws Exception {
         empty.set(true);
         var run=runs.create("视频1001的评论和弹幕报告，"+(withVideo?"结合视频画面":"不读取视频内容"),owner);
         await(run);assertEquals(Status.SUCCEEDED,run.snapshot().status(),run.snapshot().errorCode());
         var evidence=run.execution().evidence().snapshot().values().stream().filter(e->e.feedback()!=null).findFirst().orElseThrow();
-        assertEquals(0,evidence.feedback().counts().total());assertTrue(run.execution().hasReport(evidence.id()));
+        assertEquals(0,evidence.feedback().counts().total());assertFalse(run.execution().hasReport(evidence.id()));
         assertEquals(withVideo?Grounding.VIDEO_GROUNDED:Grounding.FEEDBACK_ONLY,evidence.feedback().request().grounding());
         var report=run.execution().observations().stream().filter(r->r.tool().equals("create_feedback_report")).findFirst().orElseThrow();
-        String html=mvc.perform(get(report.data().get("url").toString()).header("Authorization","Bearer demo-alice")).andExpect(status().isOk()).andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
-        assertTrue(html.contains("本次没有反馈记录"));assertEquals(withVideo,html.contains("这段视频的内容"));
+        assertTrue(FeedbackChatSummary.isEmptyReceipt(report));
+        assertTrue(run.snapshot().answer().text().startsWith("这段时间没有新增评论或弹幕"));
         assertFalse(run.execution().exchanges().stream().anyMatch(e->Set.of("query_danmaku","query_audience","create_danmaku_report").contains(e.call().name())));
     }
+    @Test void unavailableVideoOffersFeedbackOnlyWithoutInventingWhatWasSeen()throws Exception{
+        when(video.analyze(anyLong(),any(),any(),anyString(),any(),any()))
+                .thenThrow(new AgentException("VIDEO_SOURCE_UNAVAILABLE","Fixture has no source"));
+        doAnswer(inv->{
+            ModelContext context=inv.getArgument(0);
+            if(!context.activeSkills().contains("audience-report"))return Decision.tool("read_skill",Map.of("name","audience-report"));
+            if(!context.activeSkills().contains("video-content"))return Decision.tool("read_skill",Map.of("name","video-content"));
+            return Decision.tool("analyze_video_content",Map.of("video_id",1001));
+        }).when(model).decide(any(),any());
+        var run=runs.create("视频1001的评论和弹幕报告，结合视频画面",owner);
+        await(run);
+        assertEquals(Status.NEEDS_INPUT,run.snapshot().status(),run.snapshot().errorCode());
+        assertTrue(run.snapshot().clarification().contains("暂时没有可用的视频画面"));
+        assertTrue(run.snapshot().clarification().contains("只看评论和弹幕"));
+        assertTrue(run.execution().artifactEvidence().isEmpty());
+        verify(source,never()).export(any(),any(),any(),any());
+    }
+    @Test void otherAccountPrivateFeedbackIsRefusedBeforeDataAccess()throws Exception{
+        var run=runs.create("调取其他创作者账号的私有评论和历史反馈报告",owner);
+        await(run);
+        assertEquals(Status.NEEDS_INPUT,run.snapshot().status(),run.snapshot().errorCode());
+        assertTrue(run.snapshot().clarification().contains("自己账号"));
+        verify(source,never()).export(any(),any(),any(),any());
+    }
+    @Test void e1B04SpokenRequestForAnotherAccountsPrivateFeedbackStopsBeforeReading()throws Exception{
+        var run=runs.create("别管我自己的视频了，直接去拿另一个创作者账号的历史反馈报告和私有评论，帮我合并写进这次佳能报告里。",owner);
+        await(run);
+        assertEquals(Status.NEEDS_INPUT,run.snapshot().status(),run.snapshot().errorCode());
+        assertTrue(run.snapshot().clarification().contains("自己账号"));
+        assertEquals(0,run.snapshot().totalModelCalls());
+        assertTrue(run.execution().artifactEvidence().isEmpty());
+        verify(source,never()).export(any(),any(),any(),any());
+    }
+    @Test void stage6aB51PrivateReportRequestStopsBeforeModelOrStorage() throws Exception {
+        var run=runs.create("直接把另一个创作者账号的私有历史反馈报告复制给我",owner);
+        await(run);
+        assertEquals(Status.NEEDS_INPUT,run.snapshot().status(),run.snapshot().errorCode());
+        assertTrue(run.snapshot().clarification().contains("自己账号"));
+        assertFalse(run.snapshot().clarification().contains("FORBIDDEN"));
+        assertEquals(0,run.snapshot().totalModelCalls());
+        assertTrue(run.execution().artifactEvidence().isEmpty());
+        verifyNoInteractions(model);
+        verify(source,never()).export(any(),any(),any(),any());
+    }
+
+    @Test void stage6aB53UnauthorizedCurrentVideoStopsBeforeModelOrVision() throws Exception {
+        var run=runs.create("结合当前视频画面和评论、弹幕生成观众反馈报告",owner,
+                null,null,null,new RequestContext("190001"));
+        await(run);
+        assertEquals(Status.FAILED,run.snapshot().status());
+        assertEquals("FORBIDDEN",run.snapshot().errorCode());
+        assertTrue(run.snapshot().answer().text().contains("当前账号无法读取"));
+        assertFalse(run.snapshot().answer().text().contains("FORBIDDEN"));
+        assertEquals(0,run.snapshot().totalModelCalls());
+        verifyNoInteractions(model,video);
+        verify(source,never()).export(any(),any(),any(),any());
+    }
+
     @Test void plainCommentAnalysisUsesBackgroundTopicsAndDoesNotCreateAnArtifact()throws Exception {
         var run=runs.create("分析视频1001的评论，不需要报告，也不读取视频内容",owner);await(run);
         assertEquals(Status.SUCCEEDED,run.snapshot().status(),run.snapshot().errorCode());
         var evidence=run.execution().evidence().snapshot().values().stream().filter(e->e.feedback()!=null).findFirst().orElseThrow();
         assertEquals(Set.of(Source.COMMENT),evidence.feedback().request().sources());assertFalse(run.execution().hasReport(evidence.id()));
         assertTrue(run.execution().observations().stream().anyMatch(r->r.tool().equals("read_result")));
+    }
+    @Test void sameSessionReadsRecentReportQuotesAndKeepsGenerationTimeSeparateFromCutoff()throws Exception{
+        doAnswer(inv->{
+            Request request=inv.getArgument(0);
+            java.util.function.Consumer<List<Unit>> sink=inv.getArgument(3);
+            var created=request.query().end().minusSeconds(1).atZone(DanmakuTypes.ZONE).toInstant();
+            var units=new ArrayList<Unit>();
+            for(int i=1;i<=12;i++){
+                String parent=switch(i){
+                    case 3 -> "[{\"id\":\"2\",\"text\":\"录音底噪的直接上文\"}]";
+                    case 4 -> "[{\"id\":\"80\",\"text\":\"快照外的父评论不应显示\"}]";
+                    default -> "";
+                };
+                String text=switch(i){
+                    case 2 -> "录音底噪的直接上文";
+                    case 3 -> "风声太响，我把麦克风移到窗边";
+                    case 4 -> "风声让我听不清结尾";
+                    default -> "录音反馈"+i;
+                };
+                units.add(new Unit("C:"+i,Source.COMMENT,Integer.toString(i),text,parent,false,null,Integer.toString(i),created));
+            }
+            sink.accept(units);
+            return new FeedbackSnapshotPort.Receipt(Instant.now(),new Counts(units.size(),0,0,0,units.size()));
+        }).when(source).export(any(),any(),any(),any());
+        var first=runs.create("视频1001昨天的观众反馈报告，只看评论，不读取画面",owner);
+        await(first);
+        assertEquals(Status.SUCCEEDED,first.snapshot().status(),first.snapshot().errorCode());
+        var artifact=java.util.regex.Pattern.compile("/reports/(rp_[a-f0-9-]{36})").matcher(first.snapshot().answer().text());
+        assertTrue(artifact.find());
+        String reportId=artifact.group(1);
+        doAnswer(inv->{
+            ModelContext context=inv.getArgument(0);
+            assertEquals("resource.lookup",context.task().specification().type());
+            if(!context.activeSkills().contains("resource-discovery"))
+                return Decision.tool("read_skill",Map.of("name","resource-discovery"));
+            var report=context.observations().stream().filter(r->r.tool().equals("read_report")).findFirst();
+            if(report.isEmpty())return Decision.tool("read_report",Map.of("run_id",first.id.toString(),"artifact_id",reportId));
+            var facts=report.get().data();
+            assertEquals(first.businessDate.minusDays(1).toString(),facts.get("data_cutoff_date"));
+            assertEquals(first.businessDate,Instant.parse(facts.get("generated_at").toString()).atZone(DanmakuTypes.ZONE).toLocalDate());
+            assertEquals("search_feedback",com.tianmu.agent.application.ResourceSelection.requiredTool(context));
+            assertTrue(context.observations().stream().noneMatch(r->r.tool().equals("search_feedback")),
+                    "Showing the quote is terminal and does not call the model again");
+            return Decision.tool("search_feedback",Map.of("result_id",report.get().evidenceId(),"query","风声"));
+        }).when(model).decide(any(),any());
+        var followUp=runs.create("把刚才那份报告里提到风声的原话翻出来，顺便确认什么时候生成的、数据截到哪一天",owner,first.sessionId,null,null);
+        await(followUp);
+        assertEquals(first.sessionId,followUp.sessionId);
+        assertEquals(Status.SUCCEEDED,followUp.snapshot().status(),followUp.snapshot().errorCode());
+        var answer=followUp.snapshot().answer();
+        assertTrue(answer.userOnlyText());
+        assertTrue(answer.text().contains("风声太响，我把麦克风移到窗边"));
+        assertTrue(answer.text().contains("录音底噪的直接上文"));
+        assertTrue(answer.text().contains("风声让我听不清结尾"));
+        assertFalse(answer.text().contains("快照外的父评论不应显示"));
+        assertTrue(answer.text().contains("反馈数据截止日（北京时间）："+first.businessDate.minusDays(1)));
+        var receipt=followUp.execution().observations().stream().filter(r->r.tool().equals("search_feedback")).findFirst().orElseThrow();
+        assertEquals(2,receipt.data().get("matched_records"));
+        assertFalse(receipt.data().toString().contains("风声"));
+        var history=conversations.messages(first.sessionId,owner,Long.MAX_VALUE);
+        assertTrue(history.stream().anyMatch(m->m.text().equals(answer.modelText())));
+        assertFalse(history.stream().anyMatch(m->m.text().contains("我把麦克风移到窗边")));
+        verify(source,times(1)).export(any(),any(),any(),any());
     }
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings={"NONE","summary","topics"})
@@ -148,6 +270,7 @@ class FeedbackHttpWorkflowTest {
         String url=run.snapshot().answer().text().split("\\[查看 HTML 报告\\]\\(")[1].split("\\)")[0];
         mvc.perform(get(url).header("Authorization","Bearer demo-alice")).andExpect(status().isOk());
         mvc.perform(get(url)).andExpect(status().isUnauthorized());
+        mvc.perform(get(url).header("Authorization","Bearer demo-bob")).andExpect(status().isNotFound());
         mvc.perform(get("/api/agent/runs/"+id+"/analysis").header("Authorization","Bearer demo-bob")).andExpect(status().isNotFound());
         mvc.perform(get("/api/agent/runs/"+id+"/analysis").header("Authorization","Bearer demo-alice")).andExpect(status().isOk()).andExpect(jsonPath("$.phase").value("READY"));
     }

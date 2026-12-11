@@ -16,7 +16,10 @@ public class FeedbackConfiguration {
     FeedbackPreparationStore mysqlFeedbackPreparation(com.zaxxer.hikari.HikariDataSource source,org.flywaydb.core.Flyway migrations,ObjectMapper json,com.tianmu.agent.runtime.store.RunRepository runs,FeedbackRuntimeProperties governance){return new com.tianmu.agent.adapters.storage.MysqlFeedbackPreparationStore(source,json,runs::verifyReady,governance);}
     @Bean @ConditionalOnMissingBean(FeedbackPreparationStore.class)
     FeedbackPreparationStore memoryFeedbackPreparation(){return new MemoryFeedbackPreparationStore();}
-    @Bean FeedbackClusters feedbackClusters(ObjectProvider<FeedbackVectorIndex> vectors,ObjectProvider<FeedbackEmbedding> embedding){return new FeedbackClusters(vectors.getIfAvailable(),embedding.getIfAvailable());}
+    @Bean FeedbackClusters feedbackClusters(ObjectProvider<FeedbackVectorIndex> vectors,ObjectProvider<FeedbackEmbedding> embedding){
+        var external = vectors.getIfAvailable();
+        return new FeedbackClusters(external,external==null?null:embedding.getIfAvailable());
+    }
     @Bean FeedbackCompression feedbackCompression(ObjectProvider<FeedbackEmbedding> embedding,ObjectProvider<FeedbackVectorIndex> vectors,FeedbackCompressionProperties policy,FeedbackBucketProperties buckets,FeedbackTieredProperties tiered,ObjectMapper json){var compression=new FeedbackCompression(embedding.getIfAvailable(),vectors.getIfAvailable(),policy,json);compression.bucketPolicy(buckets);compression.tieredPolicy(tiered);return compression;}
     @Bean FeedbackPreparationService feedbackPreparationService(FeedbackAnalysisService analysis,FeedbackPreparationStore store,FeedbackObjects objects,FeedbackPolicy policy,FeedbackClusters clusters,FeedbackRuntimeProperties governance,FeedbackCompression compression,FeedbackRerankProperties rerank,FeedbackReusePolicy reuse,ObjectMapper json){
         String key=rerank.apiKey();

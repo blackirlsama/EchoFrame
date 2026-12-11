@@ -59,8 +59,9 @@ public final class CreateFeedbackReportTool implements AgentTool {
         var evidence=context.evidence(ToolArguments.text(call,"evidence_id"));
         if(evidence.feedback()==null || context.analysisContract()==null || !context.analysisContract().reportRequired())throw new AgentException("TASK_CONSTRAINT_VIOLATION","A requested feedback report requires completed analysis evidence");
         context.checkFeedback(evidence.feedback().request());var asset=service.asset(evidence.feedback().jobId(),context.scope(),evidence.feedback().request());
-        var document=service.reportDocument(asset);
-        var report=context.saveReport(evidence.id(),FeedbackReportRenderer.render(document));
-        return document.immediateResult(name(),report,evidence.id());
+        var projection=context.query(control->service.pipelineReport(asset,context.scope(),control));
+        if(projection.eligibleCount()==0)return FeedbackChatSummary.emptyReceipt(name(),evidence.id(),asset.snapshot().counts());
+        var report=context.saveReport(evidence.id(),projection.html());
+        return FeedbackChatSummary.reportReceipt(name(),evidence.id(),report,projection,"demo-scripted-feedback".equals(asset.model()));
     }
 }
