@@ -26,6 +26,7 @@ public final class FeedbackReportRenderer {
     private static void link(StringBuilder h,long video,long ms,String label){h.append("<a target=\"_blank\" rel=\"noopener noreferrer\" href=\"/video/").append(video).append("?t=").append(ms/1000.0).append("\">").append(e(label)).append(" ↗</a>");}
     public static byte[] render(FeedbackReportDocument document){
         var asset=document.asset();var counts=asset.snapshot().counts();var query=asset.request().query();long video=query.videoId();
+        if(counts.total()==0)throw new com.tianmu.agent.core.AgentException("RESULT_NOT_FOUND","Empty feedback has no report page");
         var h=new StringBuilder("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>观众反馈报告</title><style>");
         h.append(STYLE).append(FeedbackReportCharts.STYLE).append("</style></head><body><main><header><h1>这条视频，观众怎么说</h1><p class=\"muted\">");
         if(query.allTime())h.append("全部已保留反馈 · 截至 ").append(e(DATE.format(query.end())));

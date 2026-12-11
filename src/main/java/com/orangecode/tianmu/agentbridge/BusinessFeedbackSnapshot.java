@@ -13,8 +13,8 @@ import java.util.*;
 /** One short consistent export to a private spool; HTTP transfer and model work occur after commit. */
 public final class BusinessFeedbackSnapshot {
     public record Request(long videoId,LocalDateTime start,LocalDateTime end,Set<String> sources) {}
-    public record Unit(String id,String source,String originalId,String text,String replyContext,boolean author,Long playbackMs,String userId,Instant createdAt,Long likeCount) {
-        public Unit(String id,String source,String originalId,String text,String replyContext,boolean author,Long playbackMs,String userId,Instant createdAt){this(id,source,originalId,text,replyContext,author,playbackMs,userId,createdAt,null);}
+    public record Unit(String id,String source,String originalId,String text,String replyContext,boolean author,Long playbackMs,String userId,Instant createdAt,Long likeCount,String authorNickname,boolean reply) {
+        public Unit(String id,String source,String originalId,String text,String replyContext,boolean author,Long playbackMs,String userId,Instant createdAt){this(id,source,originalId,text,replyContext,author,playbackMs,userId,createdAt,null,"",false);}
     }
     public record Counts(long comments,long danmaku,long authorComments,long authorDanmaku,long uniqueAudience) {}
     public record Receipt(Instant dataAsOf,Counts counts) {}
@@ -50,6 +50,7 @@ public final class BusinessFeedbackSnapshot {
                 var rows=db.queryForList("SELECT *,DATE_FORMAT(create_time,'%Y-%m-%d %H:%i:%s.%f') AS created_wall FROM "+table+" WHERE video_id=? AND create_time>=? AND create_time<? AND "+key+">? ORDER BY "+key+" LIMIT 500",r.videoId(),from,to,cursor);
                 if(rows.isEmpty())break;
                 Map<Long,Comment> parents=source.equals("COMMENT")?parents(r.videoId(),rows):Map.of();
+                var nicknames=source.equals("COMMENT")?nicknames(rows):Map.<Long,String>of();
                 var likes=new HashMap<Long,Long>();
                 if(reactionsAvailable){var itemIds=rows.stream().map(row->((Number)row.get(key)).longValue()).toList();var args=new ArrayList<Object>();args.add(source);args.addAll(itemIds);
                     String placeholders=String.join(",",Collections.nCopies(itemIds.size(),"?"));
@@ -57,11 +58,13 @@ public final class BusinessFeedbackSnapshot {
                 }
                 for(var row:rows){
                     long id=((Number)row.get(key)).longValue();cursor=id;Long user=positive(row.get("user_id"));boolean author=user!=null && user==owner;
-                    String context=source.equals("COMMENT")?context(positive(row.get("parent_comment_id")),parents,owner):"";
+                    Long parent=source.equals("COMMENT")?positive(row.get("parent_comment_id")):null;
+                    String context=parent==null?"":context(parent,parents,owner);
                     Long at=null;if(source.equals("DANMAKU") && row.get("playback_time") instanceof Number time){double seconds=time.doubleValue();if(Double.isFinite(seconds) && seconds>=0 && duration!=null && seconds<duration)at=Math.round(seconds*1000);}
                     String text=BusinessDanmakuAnalysis.redact(Objects.toString(row.get("content"),""));if(text.length()>16384)throw new BridgeException("FEEDBACK_UNIT_TOO_LARGE",422);
                     Instant created=LocalDateTime.parse(row.get("created_wall").toString().replace(' ','T')).atZone(storage).toInstant();
-                    var unit=new Unit((source.equals("COMMENT")?"C:":"D:")+id,source,Long.toString(id),text,context,author,at,user==null?null:user.toString(),created,reactionsAvailable?likes.getOrDefault(id,0L):null);
+                    var unit=new Unit((source.equals("COMMENT")?"C:":"D:")+id,source,Long.toString(id),text,context,author,at,user==null?null:user.toString(),created,reactionsAvailable?likes.getOrDefault(id,0L):null,
+                            user==null?"":nicknames.getOrDefault(user,""),parent!=null);
                     bytes+=line(out,Map.of("unit",unit));
                     if(source.equals("COMMENT")){comments++;if(author)authorComments++;}else{danmaku++;if(author)authorDanmaku++;}
                     if(comments+danmaku>20000 || bytes>67108864)throw new BridgeException("FULL_ANALYSIS_TOO_LARGE",422);
@@ -71,6 +74,16 @@ public final class BusinessFeedbackSnapshot {
         }
         Instant asOf=db.queryForObject("SELECT UTC_TIMESTAMP(6)",(rs,n)->rs.getTimestamp(1,Calendar.getInstance(TimeZone.getTimeZone("UTC"))).toInstant());
         line(out,Map.of("receipt",new Receipt(asOf,new Counts(comments,danmaku,authorComments,authorDanmaku,people.size()))));
+    }
+    private Map<Long,String> nicknames(List<Map<String,Object>> rows){
+        var ids=rows.stream().map(row->positive(row.get("user_id"))).filter(Objects::nonNull).distinct().toList();
+        if(ids.isEmpty())return Map.of();
+        var names=new HashMap<Long,String>();
+        String placeholders=String.join(",",Collections.nCopies(ids.size(),"?"));
+        db.query("SELECT user_id,nickname FROM `user` WHERE user_id IN ("+placeholders+")",rs->{
+            names.put(rs.getLong("user_id"),BusinessDanmakuAnalysis.redact(Objects.toString(rs.getString("nickname"),"")));
+        },ids.toArray());
+        return names;
     }
     private Map<Long,Comment> parents(long video,List<Map<String,Object>> page){
         Map<Long,Comment> found=new HashMap<>();Set<Long> needed=new TreeSet<>(),attempted=new HashSet<>();

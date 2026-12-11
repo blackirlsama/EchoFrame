@@ -21,7 +21,7 @@ public final class ReportController {
         var owner = identity.forRun(auth.substring(7), runId);
         byte[] body = reports.report(runId, owner, artifactId);
         return ResponseEntity.ok().contentType(new MediaType("text", "html", java.nio.charset.StandardCharsets.UTF_8)).cacheControl(CacheControl.noStore())
-                .header("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'")
+                .header("Content-Security-Policy", com.tianmu.agent.feedback.FeedbackReportSecurity.responsePolicy())
                 .header("X-Content-Type-Options", "nosniff").body(body);
     }
     @GetMapping("/{artifactId}/json")
@@ -30,7 +30,7 @@ public final class ReportController {
         var owner=identity.forRun(auth.substring(7),runId);reports.report(runId,owner,artifactId);
         var provenance=reports.describeReport(runId,owner,artifactId);if(runs==null || preparation==null)throw new AgentException("RESULT_NOT_FOUND","Report JSON unavailable");
         var run=runs.owned(runId,owner);var evidence=run.execution().evidence().get(provenance.evidenceId());if(evidence==null || evidence.feedback()==null)throw new AgentException("RESULT_NOT_FOUND","Report JSON unavailable");
-        var value=preparation.storedReportJson(evidence.feedback().jobId(),owner);
+        var value=preparation.creatorReportJson(evidence.feedback().jobId(),owner);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).header("X-Content-Type-Options","nosniff").body(value);
     }
 }
