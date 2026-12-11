@@ -13,12 +13,14 @@ public class MetricTaskSpecificationResolver implements TaskSpecificationResolve
         return resolve(original,businessDate,businessDate.atStartOfDay(ZoneId.of("Asia/Shanghai")).toInstant());
     }
     public Optional<Specification> resolve(String original, LocalDate businessDate, Instant requestedAt) {
-        if (CreatorInteractionTask.requested(original) || AudienceReportTask.requested(original) || DanmakuReportTask.requested(original) || com.tianmu.agent.core.ConversationTopics.general(original)) return Optional.empty();
+        if (CreatorInteractionTask.requested(original) || VideoContentTask.videoDespiteAbsentFeedback(original)
+                || AudienceReportTask.requested(original) || DanmakuReportTask.requested(original) || com.tianmu.agent.core.ConversationTopics.general(original)) return Optional.empty();
         try { original = TaskTimeText.normalize(original); }
         catch (IllegalArgumentException | DateTimeException invalid) { return Optional.empty(); }
         var ids = DanmakuTarget.matcher(original).results().map(m -> m.group(1)).toList();
         var dates = Pattern.compile("\\d{4}-\\d{2}-\\d{2}").matcher(original).results().map(m -> m.group()).toList();
-        if(original.contains("弹幕") && ids.size()==1 && (dates.isEmpty() && !original.contains("昨天")
+        if(!original.contains("评论") && !original.matches("(?s).*(?:盘一[盘遍下]|梳理|归拢|归归类).*")
+                && original.contains("弹幕") && ids.size()==1 && (dates.isEmpty() && !original.contains("昨天")
                 || original.matches("(?s).*\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}.*"))) {
             try{
                 var spec=DanmakuReportTask.specification(DanmakuReportTask.parse(original,businessDate,requestedAt.atZone(ZoneId.of("Asia/Shanghai"))));

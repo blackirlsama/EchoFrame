@@ -37,6 +37,20 @@ class SharedResourceWorkflowTest {
         var run=runs.create("分析我上周那个小鸭视频的评论",owner);await(run);
         assertEquals(Status.SUCCEEDED,run.snapshot().status(),run.snapshot().errorCode());
     }
+    @Test void completedEmptyTitleSearchAsksForTheVideoWithoutConsultingTheModel() throws Exception {
+        when(search.search(any(), any(), any())).thenReturn(new VideoSearchPort.Page(List.of(), 0, false));
+        when(model.decide(any(), any())).thenReturn(Decision.tool("read_skill", Map.of("name", "audience-report")));
+        var run = runs.create("帮我分析《诶大狗》的观众反馈，生成一份评论和弹幕报告。", owner);
+        await(run);
+
+        assertEquals(Status.NEEDS_INPUT, run.snapshot().status(), run.snapshot().errorCode());
+        assertTrue(run.snapshot().clarification().contains("尚未找到可确定的目标视频"));
+        assertTrue(run.snapshot().clarification().contains("视频ID"));
+        assertTrue(run.execution().artifactEvidence().isEmpty());
+        verify(search).search(argThat(request -> request.query().equals("诶大狗")), eq(owner), any());
+        verify(model, never()).decide(any(), any());
+        assertEquals(0, run.snapshot().totalModelCalls());
+    }
     @Test void ambiguousCandidatesRemainDiscoveryAndCannotExposeAnalysisOrChooseTheFirst()throws Exception {
         when(search.search(any(),any(),any())).thenReturn(new VideoSearchPort.Page(List.of(candidate("1001"),candidate("1003")),2,false));
         when(model.decide(any(),any())).thenAnswer(inv->{ModelContext c=inv.getArgument(0);
@@ -100,5 +114,26 @@ class SharedResourceWorkflowTest {
             return found.isEmpty()?Decision.tool("search_my_videos",Map.of("query","小鸭")):Decision.answer("找到两个候选视频。",List.of(found.get().evidenceId()));
         });
         var run=runs.create("列出我的《小鸭》视频",owner);await(run);assertEquals(Status.SUCCEEDED,run.snapshot().status(),run.snapshot().errorCode());
+    }
+    @Test void spokenOrdinalResumesTheReportOnlyWithCurrentCreatorPermission()throws Exception{
+        Instant published=Instant.parse("2026-10-28T00:00:00Z");
+        when(search.search(any(),any(),any())).thenReturn(new VideoSearchPort.Page(List.of(
+                new VideoSearchPort.Candidate("1001","香酥豆腐",31000,published),
+                new VideoSearchPort.Candidate("1003","锅烧豆腐",32000,published)),2,false));
+        var first=runs.create("我那条豆腐视频最近一周的反馈，帮我出个报告。",owner);
+        await(first);
+        assertEquals(Status.NEEDS_INPUT,first.snapshot().status());
+        assertEquals(0,first.snapshot().totalModelCalls());
+        assertTrue(first.snapshot().clarification().contains("锅烧豆腐"));
+        String reply="第二个，算了画面和弹幕也都一起看吧";
+        assertEquals(Optional.of(1003L),repository.reportClarificationVideo(first.id,first.sessionId,owner,reply));
+        assertEquals("FORBIDDEN",assertThrows(AgentException.class,
+                ()->repository.create(reply,owner,first.sessionId,null,first.id)).code());
+        var renewed=new AccessScope("demo","alice",Set.of(1001L,1003L));
+        var next=repository.create(reply,renewed,first.sessionId,null,first.id).run();
+        var spec=com.tianmu.agent.preparation.TaskMeaning.defaults().resolve(next.query(),next.businessDate,next.createdAt);
+        assertEquals(1003L,spec.conditions().get("video_id"));
+        assertEquals(Set.of(AnalysisContract.Source.COMMENT,AnalysisContract.Source.DANMAKU,AnalysisContract.Source.VIDEO),
+                spec.reading().sources());
     }
 }

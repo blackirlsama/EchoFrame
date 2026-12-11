@@ -4,6 +4,7 @@ import com.tianmu.agent.core.*;
 import com.tianmu.agent.core.AgentTypes.AccessScope;
 import com.tianmu.agent.core.TaskTypes.Specification;
 import com.tianmu.agent.preparation.VideoDiscovery;
+import com.tianmu.agent.preparation.TaskTimeText;
 import com.tianmu.agent.query.*;
 import com.tianmu.agent.runtime.control.CallControl;
 import java.time.LocalDate;
@@ -14,15 +15,32 @@ import org.springframework.stereotype.Component;
 /** Resolves immutable page/focus input. Only the application coordinator applies the returned projection. */
 @Component
 public final class PreparationContextResolver {
-    public record Request(UUID runId,String originalQuery,String query,LocalDate businessDate,AccessScope owner,MemoryTypes.View memory,RequestContext page) {}
-    public record Resolved(MemoryTypes.View memory,String analysisQuery,Specification lookup,Long videoDurationMs) {}
+    public record Request(UUID runId,String originalQuery,String query,LocalDate businessDate,AccessScope owner,
+                          MemoryTypes.View memory,RequestContext page,boolean semanticDiscovery) {
+        public Request(UUID runId,String originalQuery,String query,LocalDate businessDate,AccessScope owner,
+                MemoryTypes.View memory,RequestContext page){
+            this(runId,originalQuery,query,businessDate,owner,memory,page,false);
+        }
+    }
+    public record Resolved(MemoryTypes.View memory,String analysisQuery,Specification lookup,Long videoDurationMs,
+                           String clarification,String priorVideoTitle) {
+        public Resolved(MemoryTypes.View memory,String analysisQuery,Specification lookup,Long videoDurationMs,String clarification) {
+            this(memory,analysisQuery,lookup,videoDurationMs,clarification,null);
+        }
+    }
     public interface Stages { <T>T call(String name,Supplier<T> action); }
     private final VideoPagePort pages;
     private final VideoSearchPort searches;
     public PreparationContextResolver(VideoPagePort pages,VideoSearchPort searches){this.pages=pages;this.searches=searches;}
+    public VideoSearchPort searchPort(){return searches;}
     @org.springframework.beans.factory.annotation.Autowired
     public PreparationContextResolver(org.springframework.beans.factory.ObjectProvider<VideoPagePort> pages,org.springframework.beans.factory.ObjectProvider<VideoSearchPort> searches) {
         this(pages.getIfAvailable(),searches.getIfAvailable());
+    }
+    private static boolean pageMatches(RequestContext page,String title){
+        String current=page.videoTitle().strip().toLowerCase(Locale.ROOT);
+        String requested=title.strip().toLowerCase(Locale.ROOT);
+        return current.equals(requested) || requested.length()>=4 && current.contains(requested);
     }
     public Resolved resolve(Request input,Supplier<CallControl> controls,Stages stages) {
         controls.get().checkpoint();var page=input.page();Long videoDurationMs=null;
@@ -35,12 +53,44 @@ public final class PreparationContextResolver {
                 page=new RequestContext(page.videoId(),metadata.title(),page.playbackMs()!=null && page.playbackMs()<metadata.durationMs()?page.playbackMs():null,page.sourceVersion());
             } else page=new RequestContext(page.videoId(),"",page.playbackMs(),page.sourceVersion());
         }
+        if(ClarificationInputs.isReport(input.query()) && !com.tianmu.agent.preparation.AudienceReportTask.isImpureOrNonReport(input.query())){
+            try{TaskTimeText.normalize(input.query(),input.businessDate());}
+            catch(IllegalArgumentException invalid){
+                if(TaskTimeText.VAGUE_REPORT_TIME_GUIDANCE.equals(invalid.getMessage()))
+                    return new Resolved(input.memory(),input.query(),null,null,invalid.getMessage());
+            } catch(java.time.DateTimeException invalid) {
+                // The report readiness check supplies the normal invalid-date clarification.
+            }
+        }
         var discovery=VideoDiscovery.request(input.query(),input.businessDate());
-        if(discovery.isPresent()) {
+        boolean historical = VideoDiscovery.historicalReport(input.query());
+        boolean report=ClarificationInputs.isReport(input.query()) && !historical;
+        boolean titleNotFound = false;
+        boolean semanticLookup=false;
+        String candidateQuestion=null;
+        String priorVideoTitle=resolvePriorVideoTitle(input,page,discovery,controls);
+        if(discovery.isPresent() && (page==null || discovery.get().startDate()!=null
+                || !pageMatches(page,discovery.get().query())
+                || ClarificationInputs.isReport(input.query()) && !page.videoTitle().equalsIgnoreCase(discovery.get().query()))) {
             page=null;
             if(searches!=null) {
                 var control=controls.get();
-                var candidates=stages.call("agent.prepare.video_discovery",()->searches.search(discovery.get(),input.owner(),control));control.checkpoint();
+                var candidates=stages.call("agent.prepare.video_discovery",()->VideoDiscovery.searchWithSeriesContext(discovery.get(),priorVideoTitle,s->searches.search(s,input.owner(),control)));control.checkpoint();
+                titleNotFound = !discovery.get().query().isBlank() && candidates.items().isEmpty() && !candidates.hasMore();
+                boolean feedbackAnalysis=ClarificationInputs.isFeedbackAnalysis(input.query())
+                        && !com.tianmu.agent.preparation.AudienceReportTask.isImpureOrNonReport(input.query());
+                if(titleNotFound && (report || feedbackAnalysis)){
+                    if(input.semanticDiscovery())semanticLookup=true;
+                    else{
+                        var recent=new VideoSearchPort.Search("",discovery.get().startDate(),discovery.get().endDate(),0,5);
+                        var options=stages.call("agent.prepare.recent_videos",()->searches.search(recent,input.owner(),control));
+                        control.checkpoint();
+                        if(!options.items().isEmpty())candidateQuestion=ResourceSelection.recentQuestion(options.items(),options.hasMore());
+                    }
+                }
+                if(report && !candidates.items().isEmpty()
+                        && (candidates.hasMore() || candidates.items().size()>1))
+                    candidateQuestion=ResourceSelection.candidateQuestion(candidates.items(),candidates.hasMore());
                 if(!candidates.hasMore() && candidates.items().size()==1) {
                     var match=candidates.items().get(0);int end=Math.min(160,match.title().length());
                     if(end>0 && Character.isHighSurrogate(match.title().charAt(end-1)))end--;
@@ -54,9 +104,32 @@ public final class PreparationContextResolver {
         var projected=memory.focus()!=null && !Objects.equals(memory.focus().referenceVideoId(),focus.referenceVideoId())
                 ?new MemoryTypes.View(memory.version(),"",List.of(),true,page,focus):memory.withContext(page,focus);
         String query=discovery.isPresent() && page!=null?VideoDiscovery.analysisText(input.query()):input.query();
-        boolean lookup=discovery.isPresent() && page==null || VideoDiscovery.historicalReport(input.query()) && !DanmakuTarget.matcher(input.query()).find();
+        boolean lookup=discovery.isPresent() && page==null || historical && !DanmakuTarget.matcher(input.query()).find();
         var specification=lookup?new Specification("resource.lookup",Map.of("selection_required",discovery.isPresent() && page==null && VideoDiscovery.requiresSelection(input.query()),
-                "report_reference_required",VideoDiscovery.historicalReport(input.query())),Map.of()):null;
-        return new Resolved(projected,query,specification,videoDurationMs);
+                "report_reference_required",historical,"semantic_video_lookup",semanticLookup,
+                "historical_quotes_requested",historical && ResourceSelection.requestsQuotes(input.originalQuery())),Map.of()):null;
+        String clarification=historical || semanticLookup?null:candidateQuestion!=null?candidateQuestion
+                :titleNotFound?ResourceSelection.question(specification,List.of()).orElse(null):null;
+        return new Resolved(projected,query,specification,videoDurationMs,clarification,priorVideoTitle);
+    }
+    private String resolvePriorVideoTitle(Request input,RequestContext page,Optional<VideoSearchPort.Search> discovery,Supplier<CallControl> controls) {
+        if(page!=null && page.videoTitle()!=null && !page.videoTitle().isBlank())return page.videoTitle();
+        if(!VideoDiscovery.mentionsPureEpisode(input.query())
+                && !(discovery.isPresent() && VideoDiscovery.isPureEpisodeQuery(discovery.get().query())))return null;
+        var prior=input.memory().focus()!=null?input.memory().focus():ConversationFocus.recover(input.memory().recent(),null);
+        if(prior==null)return null;
+        if(prior.referenceVideoId()!=null && pages!=null) {
+            try {
+                long priorId=Long.parseLong(prior.referenceVideoId());
+                if(input.owner().readableVideoIds().contains(priorId)) {
+                    var metadata=pages.page(priorId,input.owner());
+                    controls.get().checkpoint();
+                    if(metadata!=null && metadata.title()!=null && !metadata.title().isBlank())return metadata.title();
+                }
+            } catch(NumberFormatException ignored) {
+                // Fall back to the remembered user phrasing if no numeric ID is stored.
+            }
+        }
+        return prior.request();
     }
 }

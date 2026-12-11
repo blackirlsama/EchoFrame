@@ -10,7 +10,12 @@ public record PreparationPolicy(@DefaultValue("300ms") Duration faqTimeout,
                                 @DefaultValue("8s") Duration emotionTimeout,
                                 @DefaultValue("8s") Duration intentTimeout,
                                 @DefaultValue("false") boolean deterministicRouting,
-                                @DefaultValue("true") boolean emotionEnabled) {
+                                @DefaultValue("true") boolean emotionEnabled,
+                                @DefaultValue("true") boolean reportRuleRouting) {
+    public PreparationPolicy(Duration faq, Duration understanding, Duration emotion, Duration intent,
+                             boolean deterministicRouting, boolean emotionEnabled) {
+        this(faq, understanding, emotion, intent, deterministicRouting, emotionEnabled, false);
+    }
     /** Retains the model-first behavior of explicitly constructed legacy pipelines. */
     public PreparationPolicy(Duration faq, Duration understanding, Duration emotion, Duration intent) { this(faq, understanding, emotion, intent, false, true); }
     public PreparationPolicy(Duration faq, Duration understanding, Duration emotion) { this(faq, understanding, emotion, understanding); }

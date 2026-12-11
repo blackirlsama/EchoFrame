@@ -11,12 +11,16 @@ import java.util.regex.Pattern;
 @org.springframework.core.annotation.Order(0)
 public class MetricQueryReadiness implements QueryReadinessPolicy {
     public Optional<Clarification> validate(Input input) {
-        if (AudienceReportTask.requested(input.targetedQuery()) || DanmakuReportTask.requested(input.targetedQuery()) || com.tianmu.agent.core.ConversationTopics.general(input.targetedQuery())) return Optional.empty();
-        if (!input.targetedQuery().contains("弹幕")) return Optional.empty();
+        String query = input.targetedQuery();
+        if (VideoContentTask.videoDespiteAbsentFeedback(query) || AudienceReportTask.requested(query)
+                || DanmakuReportTask.requested(query) || com.tianmu.agent.core.ConversationTopics.general(query)) return Optional.empty();
+        if (!query.contains("弹幕")) return Optional.empty();
+        if (Pattern.compile("(?:不用管|不要管|不管|不要看|不用看|不看|别看|别读|不读|不用读|不要读|排除|去掉).{0,8}弹幕|弹幕.{0,4}(?:不用管|不要看|不用看|别看|别读|不用读)").matcher(query).find())
+            return Optional.empty();
         final String text;
         try {
-            text=TaskTimeText.normalize(input.targetedQuery());
-            DanmakuReportTask.parse(text,input.businessDate(),input.requestedAt().atZone(ZoneId.of("Asia/Shanghai"))).checkTime(Instant.now());
+            text=TaskTimeText.normalize(query);
+            DanmakuReportTask.parse(text,input.businessDate(),input.requestedAt().atZone(ZoneId.of("Asia/Shanghai"))).checkTime(input.requestedAt());
         } catch(RuntimeException invalid) { return ask("请明确一个视频及有效日期或完整起止时间，无法识别的时间不能按全量查询。"); }
         if(!Pattern.compile("\\d{4}-\\d{2}-\\d{2}").matcher(text).find() && !text.contains("昨天")
                 || text.matches("(?s).*\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}.*")) {

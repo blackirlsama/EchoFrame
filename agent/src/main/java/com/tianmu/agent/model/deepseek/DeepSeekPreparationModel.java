@@ -27,7 +27,7 @@ final class DeepSeekPreparationModel implements PreparationModelPort {
     private final DeepSeekClient client;
     private final DeepSeekProperties config;
     private final ObjectMapper mapper;
-    private final String emotionPrompt, understandingPrompt, intentPrompt, legacyIntentPrompt;
+    private final String emotionPrompt, understandingPrompt, intentPrompt, legacyIntentPrompt, videoMatchPrompt;
     private final PromptCatalog prompts;
     DeepSeekPreparationModel(DeepSeekClient client, DeepSeekProperties config, ObjectMapper mapper, PromptCatalog prompts) {
         this.client = client; this.config = config; this.mapper = mapper;this.prompts=prompts;
@@ -36,6 +36,7 @@ final class DeepSeekPreparationModel implements PreparationModelPort {
         understandingPrompt = prompts.text("preparation.understanding") + common;
         intentPrompt = prompts.text("preparation.intent") + common;
         legacyIntentPrompt = prompts.text("preparation.intent-legacy") + common;
+        videoMatchPrompt = prompts.text("preparation.video-match") + common;
     }
     private Map<String, Object> context(Input input, CallControl control, boolean includeTaskContext) {
         Map<String, Object> payload = new LinkedHashMap<>();
@@ -89,9 +90,38 @@ final class DeepSeekPreparationModel implements PreparationModelPort {
         String inputVersion = Context.usesCompactPreparation(projection) ? "preparation-input-v4" : "preparation-input-v3";
         try {
             return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(mapper.writeValueAsBytes(
-                java.util.List.of("chat-native-v1",inputVersion,config.baseUrl().toString(),config.preparationModel(),config.preparationMaxTokens(),emotionPrompt,understandingPrompt,intentPrompt,legacyIntentPrompt))));
+                java.util.List.of("chat-native-v1",inputVersion,config.baseUrl().toString(),config.preparationModel(),config.preparationMaxTokens(),emotionPrompt,understandingPrompt,intentPrompt,legacyIntentPrompt,videoMatchPrompt))));
         } catch(Exception error){throw new IllegalStateException("Cannot fingerprint preparation model",error);}
     }
+    @Override
+    public List<Long> matchOwnedVideos(Input input, List<com.tianmu.agent.query.VideoSearchPort.Candidate> candidates,
+                                       CallControl control) {
+        if (candidates == null || candidates.isEmpty()) return List.of();
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("query", input.query());
+        payload.put("candidates", candidates.stream().map(candidate -> {
+            var view = new LinkedHashMap<String, Object>();
+            view.put("videoId", candidate.videoId());
+            view.put("title", candidate.title());
+            view.put("publishedDate", candidate.publishedAt().atZone(java.time.ZoneId.of("Asia/Shanghai")).toLocalDate().toString());
+            view.put("durationMs", candidate.durationMs());
+            return view;
+        }).toList());
+        JsonNode result = call("preparation.video-match", "OWNED_VIDEO", videoMatchPrompt, payload, control, 256);
+        fields(result, "videoIds");
+        if (!result.path("videoIds").isArray() || result.path("videoIds").size() > 20)
+            throw new IllegalArgumentException("Invalid owned video match");
+        var ids = new java.util.ArrayList<Long>();
+        for (var item : result.path("videoIds")) {
+            long id;
+            if (item.isNumber()) id = item.longValue();
+            else if (item.isTextual() && item.textValue().matches("[1-9][0-9]{0,18}")) id = Long.parseLong(item.textValue());
+            else throw new IllegalArgumentException("Invalid owned video id");
+            if (!ids.contains(id)) ids.add(id);
+        }
+        return List.copyOf(ids);
+    }
+
     public Emotion emotion(Input input, CallControl control) {
         JsonNode result = call("preparation.emotion","CLASSIFY",emotionPrompt, context(input,control,false), control, 128);
         fields(result, "emotion"); return Emotion.valueOf(text(result, "emotion"));
@@ -143,6 +173,8 @@ final class DeepSeekPreparationModel implements PreparationModelPort {
                 throw new IllegalArgumentException("Invalid understanding text");
         Map<String, Object> conditions = mapper.convertValue(result.path("conditions"),
                 new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {});
+        if(conditions.get("sources") instanceof java.util.Collection<?> || conditions.get("sources") instanceof Map<?,?>)
+            conditions.remove("sources");
         boolean clarify = result.path("needsClarification").booleanValue();
         String rewrite = result.path("rewrittenQuery").textValue();
         if(!structured)return new Understanding(clarify,result.path("clarificationQuestion").textValue(),conditions,rewrite);

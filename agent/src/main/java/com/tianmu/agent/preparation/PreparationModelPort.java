@@ -2,7 +2,9 @@ package com.tianmu.agent.preparation;
 
 import com.tianmu.agent.core.PreparationTypes.*;
 import com.tianmu.agent.core.TaskTypes.Specification;
+import com.tianmu.agent.query.VideoSearchPort;
 import com.tianmu.agent.runtime.control.CallControl;
+import java.util.List;
 
 /** Independent intent and clarification/condition candidates, plus optional emotion. */
 public interface PreparationModelPort {
@@ -17,6 +19,10 @@ public interface PreparationModelPort {
     default Understanding clarification(Input input, CallControl control) { return understand(input, control); }
     default Understanding clarification(Input input, Specification taskCandidate, boolean requiresClarification, CallControl control) {
         return clarification(input, control);
+    }
+    /** Suggest owned-video ids only from the host-provided candidate list; the host re-authorizes. */
+    default List<Long> matchOwnedVideos(Input input, List<VideoSearchPort.Candidate> candidates, CallControl control) {
+        return List.of();
     }
     Emotion emotion(Input input, CallControl control);
 }

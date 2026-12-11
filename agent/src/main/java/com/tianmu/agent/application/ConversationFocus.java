@@ -7,8 +7,11 @@ import java.util.*;
 /** Retains the user's own request, never an LLM-generated assertion or permission grant. */
 public final class ConversationFocus {
     private ConversationFocus() {}
+    private static final java.util.regex.Pattern SWITCH_TARGET = java.util.regex.Pattern.compile(
+            "(?:顺手|再|也)?(?:把|看|出|分析|换[成到]).{0,12}(?:第[1-9一二三四五六七八九十]+[集期条部]|另[一外](?:条|期|个|支))");
     public static boolean continuation(String text) {
-        return text.length() <= 80 && !ConversationTopics.general(text) && text.matches("(?s)(?:就是|就|对[，,]?|是[的，,]?|继续|再|更|按|基于|针对|只看|只分析|仅|不看|不要|不用|这次|加上|也看|改为|换成).*");
+        if (text == null || SWITCH_TARGET.matcher(text).find()) return false;
+        return text.length() <= 80 && !ConversationTopics.general(text) && text.matches("(?s)(?:就是|就|对[，,]?|是[的，,]?|好[的]?[，,]|行[，,]|那(?:[，,]|不看|就|改|换|按|把)?|继续|再|更|按|基于|针对|只看|只分析|仅|不看|不要|不用|这次|加上|也看|改为|换成|算了|哦对了|先别看|别管|帮我生成(?:完整)?报告).*");
     }
     /** Existing sessions can recover a goal from user words without generating a summary. */
     public static Focus recover(List<MemoryTypes.Message> recent, RequestContext page) {

@@ -47,9 +47,24 @@ public final class ContextLifecycle {
     public void bindFocus(RunState run,com.tianmu.agent.core.TaskTypes.Specification specification) {
         var focus=run.memory().focus();
         if(focus==null)return;
-        var updated=new com.tianmu.agent.core.MemoryTypes.Focus(focus.request(),focus.sourceRunId(),focus.referenceVideoId(),specification);
+        String referenceVideoId=focus.referenceVideoId();
+        if(referenceVideoId==null || referenceVideoId.isBlank()) {
+            String resolved=resolvedVideoId(specification);
+            if(resolved!=null)referenceVideoId=resolved;
+        }
+        var updated=new com.tianmu.agent.core.MemoryTypes.Focus(focus.request(),focus.sourceRunId(),referenceVideoId,specification);
         run.memory(run.memory().withContext(run.memory().environment(),updated));
         if(conversations!=null)conversations.focus(run,updated);
+    }
+    private static String resolvedVideoId(com.tianmu.agent.core.TaskTypes.Specification specification) {
+        if(specification==null)return null;
+        Object raw=specification.conditions().get("video_id");
+        if(raw instanceof Number number && number.longValue()>0)return String.valueOf(number.longValue());
+        if(raw instanceof String text) {
+            String trimmed=text.strip();
+            if(trimmed.matches("[1-9]\\d*"))return trimmed;
+        }
+        return null;
     }
     public void resume(RunState run,boolean direct) {
         if(boundedContent(run)){transcriptChat.project(run);transcriptChat.verify(run);return;}
