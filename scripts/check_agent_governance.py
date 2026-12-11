@@ -38,8 +38,11 @@ def catalog():
               "| `agent.memory.enabled` | persistent 为 true；基础为 false | AGENT_MEMORY_ENABLED。启动生效，启用需要 MySQL；账号的读写模式和自动整理独立设置。 |",
               "| `agent.compaction.enabled` | true（仅 MySQL 生效） | AGENT_COMPACTION_ENABLED。启动生效，启用需要 MySQL；后台摘要生成需要记忆模型。 |",
               "| `agent.memory.embedding.enabled` | auto | AGENT_MEMORY_EMBEDDING_ENABLED。个人记忆开启且配置独立 endpoint、token-file、revision 后启动；缺少配置时使用关键词召回。显式 true/false 可覆盖。 |", ""]
-    lines += ["## agent.preparation 报告规则路径", "", "| 属性键 | 默认值 | 消费及生效语义 |", "|---|---|---|",
-              "| `agent.preparation.report-rule-routing` | true | 布尔值 true/false，无量纲。别名 `AGENT_PREPARATION_REPORT_RULE_ROUTING`。PreparationPolicy → PreparationService、BusinessTaskExecutionPolicy。启动绑定，在受理新 Run 时捕获；已有快照缺字段时保留原开场和目录。明确报告或规则已确认的澄清走本地，语义不确定时继续调用模型。已锁定代表材料报告由宿主加载 Skill 并缩窄目录。显式全规则开关对准备流程保持优先。 |", ""]
+    lines += ["## agent.preparation 开场规划与报告工具", "", "| 属性键 | 默认值 | 消费及生效语义 |", "|---|---|---|",
+              "| `agent.preparation.mode` | ai-first | 枚举 ai-first / legacy-rules / rule-only，别名 `AGENT_PREPARATION_MODE`。PreparationPolicy → PreparationService。启动绑定，受理时冻结到快照。已有快照缺字段时按旧开场策略处理。显式 deterministic-routing 仍优先。 |",
+              "| `agent.preparation.emotion-enabled` | false | 布尔值，别名 `AGENT_PREPARATION_EMOTION_ENABLED`。启用时另开独立情绪识别调用；全规则模式仍跳过。受理新 Run 时捕获。 |",
+              "| `agent.preparation.report-rule-routing` | true | 布尔值，别名 `AGENT_PREPARATION_REPORT_RULE_ROUTING`。控制 legacy-rules 下已确认的报告和澄清是否走规则快路径。受理新 Run 时捕获。 |",
+              "| `agent.preparation.report-execution-acceleration` | true | 布尔值，别名 `AGENT_PREPARATION_REPORT_EXECUTION_ACCELERATION`。BusinessTaskExecutionPolicy 为已锁定代表材料的报告预读技能并缩小工具目录。受理时冻结；历史快照缺字段沿用其旧 reportRuleRouting 值。 |", ""]
     lines += ["## agent.context 投影顺序", "", "| 属性键 | 默认值 | 消费及生效语义 |", "|---|---|---|",
               "| `agent.context.tail-projection-enabled` | true | ContextPolicy → ExecutionPolicyFactory、DeepSeekClient；YAML别名 `AGENT_CONTEXT_TAIL_PROJECTION_ENABLED`。启动绑定。新Run使用v8，关闭后新Run使用v1；已保存快照继续使用其原投影。保留新版快照期间使用兼容二进制回退。 |", ""]
     lines += ["## agent.feedback.compression协议", "", "| 属性键 | 默认值 | 消费及生效语义 |", "|---|---|---|",
