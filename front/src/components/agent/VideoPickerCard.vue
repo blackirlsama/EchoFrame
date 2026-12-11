@@ -73,8 +73,9 @@
 
 <script setup>
 /* global defineProps, defineEmits */
-import { onBeforeUnmount, ref } from 'vue';
+import { onBeforeUnmount, reactive, ref, toRefs } from 'vue';
 import { getMyVideos } from '@/api/agent';
+import { createVideoPickerSearch } from '@/agent/video-picker.mjs';
 
 defineProps({
   picker: { type: Object, required: true },
@@ -84,13 +85,10 @@ defineEmits(['select']);
 
 const expanded = ref(false);
 const searchQuery = ref('');
-const items = ref([]);
-const nextOffset = ref(0);
-const hasMore = ref(false);
-const loading = ref(false);
-const errorMessage = ref('');
+const searchState = reactive({ items: [], nextOffset: 0, hasMore: false, loading: false, errorMessage: '' });
+const { items, hasMore, loading, errorMessage } = toRefs(searchState);
+const search = createVideoPickerSearch(searchState, getMyVideos);
 let debounceTimer = null;
-let requestController = null;
 
 function formatDate(iso) {
   if (!iso || typeof iso !== 'string') return '';
@@ -105,51 +103,28 @@ function formatDuration(ms) {
   return `${min}:${sec}`;
 }
 
-async function fetchVideos(offset = 0, append = false) {
-  requestController?.abort();
-  requestController = new AbortController();
-  loading.value = true;
-  errorMessage.value = '';
-  try {
-    const page = await getMyVideos(
-      { query: searchQuery.value.trim(), offset, limit: 10 },
-      requestController.signal
-    );
-    const list = Array.isArray(page?.items) ? page.items : [];
-    items.value = append ? [...items.value, ...list] : list;
-    nextOffset.value = Number.isSafeInteger(page?.nextOffset) ? page.nextOffset : offset + list.length;
-    hasMore.value = Boolean(page?.hasMore);
-  } catch (error) {
-    if (error?.name !== 'AbortError') {
-      errorMessage.value = error?.message || '视频列表加载失败';
-    }
-  } finally {
-    loading.value = false;
-  }
-}
-
 function toggleBrowse() {
   expanded.value = !expanded.value;
   if (expanded.value && !items.value.length && !loading.value) {
-    fetchVideos(0, false);
+    search.fetchPage(searchQuery.value);
   }
 }
 
 function onSearchInput() {
   clearTimeout(debounceTimer);
+  search.reset();
   debounceTimer = setTimeout(() => {
-    fetchVideos(0, false);
+    search.fetchPage(searchQuery.value);
   }, 250);
 }
 
 function loadMore() {
-  if (loading.value || !hasMore.value) return;
-  fetchVideos(nextOffset.value, true);
+  search.fetchPage(searchQuery.value, true);
 }
 
 onBeforeUnmount(() => {
   clearTimeout(debounceTimer);
-  requestController?.abort();
+  search.cancel();
 });
 </script>
 

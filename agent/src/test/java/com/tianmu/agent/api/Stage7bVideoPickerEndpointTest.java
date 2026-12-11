@@ -56,6 +56,16 @@ class Stage7bVideoPickerEndpointTest {
         assertEquals(1, items.size());
         assertEquals("10013", items.get(0).get("videoId"));
         assertEquals("葱烧豆腐 | 唯一的缺点是特别费白米饭", items.get(0).get("title"));
+
+        var lastPageLink = controller.mine("豆腐", 999, 1, "Bearer valid-tok");
+        assertEquals(1000, lastPageLink.get("nextOffset"));
+        assertEquals(true, lastPageLink.get("hasMore"));
+        var lastPage = controller.mine("豆腐", 1000, 1, "Bearer valid-tok");
+        assertEquals(1000, lastPage.get("nextOffset"));
+        assertEquals(false, lastPage.get("hasMore"));
+        assertEquals(items, lastPage.get("items"));
+        assertEquals("INVALID_REQUEST", assertThrows(AgentException.class,
+                () -> controller.mine("豆腐", 1001, 1, "Bearer valid-tok")).code());
     }
 
     @Test

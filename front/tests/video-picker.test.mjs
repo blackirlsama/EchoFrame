@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import { computed, ref } from 'vue'
 import { validRunId } from '../src/agent/protocol.mjs'
 import {
+  createVideoPickerSearch,
   extractVideoPicker,
   isVideoPickerClarification,
   parseVideoSelectionReply,
@@ -91,6 +92,63 @@ test('myVideosPath builds validated endpoint URL with query, offset, and limit',
   assert.equal(parseVideoSelectionReply('视频10008'), '10008')
   assert.equal(parseVideoSelectionReply('视频10008 顺便看看前3天'), null)
   assert.equal(isVideoPickerClarification('请明确一个本人视频及有效时间区间'), true)
+})
+
+test('video picker can fetch the last allowed page without wrapping to the first one', async () => {
+  assert.match(myVideosPath({ offset: 1000 }), /offset=1000/)
+  assert.throws(() => myVideosPath({ offset: 1010 }), RangeError)
+  const state = { items: ['previous page'], nextOffset: 1000, hasMore: true, loading: false, errorMessage: '' }
+  const offsets = []
+  const search = createVideoPickerSearch(state, async ({ offset }) => {
+    offsets.push(offset)
+    return { items: ['last page'], nextOffset: 1010, hasMore: true }
+  })
+  await search.fetchPage('豆腐', true)
+  await search.fetchPage('豆腐', true)
+  assert.deepEqual(offsets, [1000])
+  assert.deepEqual(state.items, ['previous page', 'last page'])
+  assert.equal(state.nextOffset, 1000)
+  assert.equal(state.hasMore, false)
+})
+
+test('switching a video search invalidates old requests before debounce and protects new loading state', async () => {
+  const state = { items: [], nextOffset: 0, hasMore: false, loading: false, errorMessage: '' }
+  const pending = []
+  const search = createVideoPickerSearch(state, (params, signal) => new Promise((resolve, reject) => {
+    pending.push({ ...params, signal, resolve, reject })
+  }))
+  const first = search.fetchPage('A')
+  pending[0].resolve({ items: ['A1'], nextOffset: 10, hasMore: true })
+  await first
+  const oldAppend = search.fetchPage('A', true)
+  assert.equal(pending[1].offset, 10)
+  search.reset()
+  assert.equal(pending[1].signal.aborted, true)
+  assert.equal(state.nextOffset, 0)
+  assert.equal(state.hasMore, false)
+  assert.deepEqual(state.items, [])
+  await search.fetchPage('B', true)
+  assert.equal(pending.length, 2)
+  const newFirst = search.fetchPage('B')
+  pending[1].reject(new DOMException('Aborted', 'AbortError'))
+  await oldAppend
+  assert.equal(state.loading, true)
+  assert.equal(pending[2].offset, 0)
+  pending[2].resolve({ items: ['B1'], nextOffset: 10, hasMore: true })
+  await newFirst
+  assert.deepEqual(state.items, ['B1'])
+  assert.equal(state.loading, false)
+
+  const stale = search.fetchPage('C')
+  const newest = search.fetchPage('D')
+  pending[4].resolve({ items: ['D1'], nextOffset: 1, hasMore: false })
+  await newest
+  pending[3].resolve({ items: ['C1'], nextOffset: 10, hasMore: true })
+  await stale
+  assert.deepEqual(state.items, ['D1'])
+  assert.equal(state.nextOffset, 1)
+  assert.equal(state.hasMore, false)
+  assert.equal(state.errorMessage, '')
 })
 
 test('foldConversationTurns collapses video-picker clarification + 视频ID into single assistant turn on history and reload', () => {

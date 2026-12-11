@@ -16,6 +16,7 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 @RequestMapping("/api/agent/videos")
 public final class CreatorAccessController {
+    private static final int MAX_VIDEOS_OFFSET = 1000;
     private final IdentityPort identity;
     private final ObjectProvider<VideoSearchPort> videoSearch;
 
@@ -45,7 +46,7 @@ public final class CreatorAccessController {
             @RequestParam(value = "limit", required = false, defaultValue = "10") int limit,
             @RequestHeader(value = "Authorization", required = false) String auth) {
         if (auth == null || !auth.startsWith("Bearer ")) throw new AgentException("UNAUTHORIZED", "Login required");
-        if (query == null || query.length() > 120 || offset < 0 || offset > 1000 || limit < 1 || limit > 20) {
+        if (query == null || query.length() > 120 || offset < 0 || offset > MAX_VIDEOS_OFFSET || limit < 1 || limit > 20) {
             throw new AgentException("INVALID_REQUEST", "Invalid video search parameters");
         }
         var owner = identity.authenticate(auth.substring(7));
@@ -62,6 +63,8 @@ public final class CreatorAccessController {
                 "durationMs", candidate.durationMs(),
                 "publishedAt", candidate.publishedAt().toString()
         )).toList();
-        return Map.of("items", items, "nextOffset", page.nextOffset(), "hasMore", page.hasMore());
+        int nextOffset = page.nextOffset();
+        boolean hasMore = page.hasMore() && nextOffset > offset && nextOffset <= MAX_VIDEOS_OFFSET;
+        return Map.of("items", items, "nextOffset", Math.min(nextOffset, MAX_VIDEOS_OFFSET), "hasMore", hasMore);
     }
 }
