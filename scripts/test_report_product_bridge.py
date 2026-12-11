@@ -430,6 +430,17 @@ class BundleValidationTest(TempDirTest):
         self._expect_refused("method_topics_disagrees_with_cards", json_bytes=product_json_bytes(
             method={"raw": 0, "topics": 3, "unclassified": 0, "eligible": 0, "representatives": 0}))
 
+    def test_creator_report_binds_originals_to_public_counts(self):
+        original = {"text": "说明里的原话", "source": "DANMAKU", "playbackMs": 1500,
+                    "likes": 2, "createdAt": "2026-11-12T00:00:00Z"}
+        method = {"topics": 0, "eligible_comments": 0, "eligible_danmaku": 1}
+        bundle = self._load(json_bytes=product_json_bytes(method=method, originalSearchPool=[original]))
+        self.assertEqual(bundle.report["originalSearchPool"], [original])
+        self._expect_refused("original_counts_disagree_with_sources", json_bytes=product_json_bytes(
+            method=method, originalSearchPool=[]))
+        self._expect_refused("creator_report_contains_internal_method", json_bytes=product_json_bytes(
+            method=dict(method, route="VECTOR_RERANK"), originalSearchPool=[original]))
+
     def test_duplicate_sources_are_refused(self):
         self._expect_refused("duplicate_scope_source",
                              json_bytes=product_json_bytes(scope=product_scope(
@@ -513,6 +524,50 @@ class BundleValidationTest(TempDirTest):
 
 
 class BridgeImportTest(TempDirTest):
+    def test_empty_material_receipt_requires_matching_zero_count(self):
+        from report_evaluation import product_bundle
+        root = make_bundle(self.tmp / "capture")
+        manifest_path = root / "bundle.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        run = manifest["run"]
+        answer = "这段时间暂未获取到可分析的评论或弹幕。你可以换一个时间段，或稍后再试。"
+        run.update(artifact_id=None, html_url=None, json_url=None, answer_text=answer,
+                   receipt_tool="prepare_feedback_materials",
+                   receipt={"status": "NO_FEEDBACK", "evidence_id": run["evidence_id"],
+                            "materials_id": run["evidence_id"], "chat_summary": answer, "summary": {"eligible": 0}})
+        manifest["responses"] = {"json": None, "html": None}
+        manifest["access_checks"] = []
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        self.assertTrue(product_bundle.load_bundle(root).text_only)
+        run["receipt"]["summary"]["eligible"] = 1
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        with self.assertRaisesRegex(product_bundle.BundleError, "bad_empty_material_receipt"):
+            product_bundle.load_bundle(root)
+
+    def test_text_only_feedback_is_a_success_without_report_artifacts(self):
+        from report_evaluation import product_bridge, product_bundle
+        root = make_bundle(self.tmp / "capture")
+        manifest_path = root / "bundle.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        run = manifest["run"]
+        answer = "这段时间暂无可分析的留言。可以换一个时间段再试。"
+        run.update(artifact_id=None, html_url=None, json_url=None, answer_text=answer,
+                   receipt={"status": "NO_FEEDBACK", "evidence_id": run["evidence_id"], "chat_summary": answer})
+        manifest["responses"] = {"json": None, "html": None}
+        manifest["access_checks"] = []
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        bundle = product_bundle.load_bundle(root)
+        trial = product_bridge.import_bundle(self.tmp / "out", make_case(), bundle)
+        result = delivery.check_delivery(trial.dir, trial.meta["case_snapshot"])
+        self.assertTrue(result["passed"], result["reasons"])
+        self.assertTrue(result["text_only_no_feedback"])
+        self.assertFalse(bundle.delivered)
+        self.assertEqual(summary.summarize_run(self.tmp / "out")["rows"][0]["classification"], "success_no_feedback")
+        run["receipt"]["url"] = "/api/agent/runs/x/reports/y"
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        with self.assertRaisesRegex(product_bundle.BundleError, "unexpected_artifact_without_feedback"):
+            product_bundle.load_bundle(root)
+
     def test_import_creates_trial_and_preserves_original_bytes(self):
         from report_evaluation import product_bridge, product_bundle
         bundle = product_bundle.load_bundle(make_bundle(self.tmp / "b"))
@@ -696,6 +751,11 @@ class RealProductCaptureTest(TempDirTest):
         _source, bundle, trial = self._import("product-empty")
         result = delivery.check_delivery(trial.dir, trial.meta["case_snapshot"])
         self.assertTrue(result["passed"], result["reasons"])
+        if bundle.text_only:
+            self.assertTrue(result["text_only_no_feedback"])
+            self.assertIsNone(bundle.json_bytes)
+            self.assertIsNone(bundle.html_bytes)
+            return
         self.assertEqual(bundle.report["topics"], [])
         self.assertEqual(bundle.report["otherTopics"], [])
         self.assertEqual(bundle.report["method"]["raw"], 0)
@@ -775,6 +835,7 @@ class ProductCliTest(TempDirTest):
         return cli(*args), out
 
     def test_clean_batch_exits_zero(self):
+        from report_evaluation import product_bundle
         (code, out, err), root = self._run(
             [real_case("product-success"), real_case("product-empty"), real_case("product-needs-input")],
             ["product-success", "product-empty", "product-needs-input"])
@@ -782,7 +843,10 @@ class ProductCliTest(TempDirTest):
         payload = json.loads(out)
         self.assertEqual(payload["trials_created"], 3)
         self.assertEqual(payload["evidence_level"], "product_http_mockmvc")
-        self.assertEqual(payload["classifications"], {"success_delivered": 2, "needs_input": 1})
+        empty = product_bundle.load_bundle(REAL_CAPTURE_ROOT / "product-empty")
+        expected = {"success_delivered": 1, "success_no_feedback": 1, "needs_input": 1} if empty.text_only else {
+            "success_delivered": 2, "needs_input": 1}
+        self.assertEqual(payload["classifications"], expected)
         result = json.loads((root / "summary.json").read_text(encoding="utf-8"))
         self.assertEqual(result["corrupted_trial_count"], 0)
         self.assertEqual({r["evidence_level"] for r in result["rows"]}, {"product_http_mockmvc"})

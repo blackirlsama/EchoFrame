@@ -408,10 +408,15 @@ def check_product_delivery(trial_dir, case):
         return result
     reasons = list(bundle.delivery_problems)
     reasons.extend("product_" + p if not p.startswith("product_") else p for p in bind_case(bundle, case))
-    if bundle.json_bytes is None:
-        reasons.append("missing_artifact:report.json")
-    if bundle.html_bytes is None:
-        reasons.append("missing_artifact:report.html")
+    if bundle.text_only:
+        result["text_only_no_feedback"] = True
+        if summary.get("report_id") is not None:
+            reasons.append("unexpected_report_id")
+    else:
+        if bundle.json_bytes is None:
+            reasons.append("missing_artifact:report.json")
+        if bundle.html_bytes is None:
+            reasons.append("missing_artifact:report.html")
     if bundle.delivered and summary.get("report_id") != bundle.manifest["run"].get("artifact_id"):
         reasons.append("report_id_mismatch")
     report_drift, _trace_drift = _identity_drift(trial_dir, bundle)

@@ -5,9 +5,14 @@ import com.tianmu.agent.core.*;
 import com.tianmu.agent.core.AgentTypes.*;
 import com.tianmu.agent.adapters.storage.MysqlRunRepository;
 import com.tianmu.agent.runtime.RunState;
+import com.tianmu.agent.runtime.control.CallControl;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.context.*;
@@ -16,12 +21,15 @@ import javax.sql.DataSource;
 import java.util.*;
 import java.util.concurrent.*;
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.*;
 
 @EnabledIfEnvironmentVariable(named="AGENT_MEMORY_IT",matches="true")
 @ActiveProfiles("demo")
+@Import(CompactionIntegrationTest.LocalModelConfiguration.class)
 @org.springframework.test.annotation.DirtiesContext(classMode=org.springframework.test.annotation.DirtiesContext.ClassMode.AFTER_CLASS)
-@SpringBootTest(properties={"agent.memory.enabled=true","agent.compaction.enabled=true","agent.compaction.trigger-bytes=512","agent.storage.mode=mysql","agent.storage.object-store=file","agent.storage.object-directory=./target/test-artifacts/compaction","agent.storage.redis.enabled=false","harness.trace.directory=./target/test-traces/compaction"})
+@SpringBootTest(properties={"agent.memory.enabled=true","agent.compaction.enabled=true","agent.compaction.trigger-bytes=512",
+        "agent.memory.runtime.poll-millis=3600000","agent.storage.mode=mysql","agent.storage.object-store=file",
+        "agent.storage.object-directory=./target/test-artifacts/compaction","agent.storage.redis.enabled=false",
+        "harness.trace.directory=./target/test-traces/compaction"})
 class CompactionIntegrationTest {
     @DynamicPropertySource static void database(DynamicPropertyRegistry r){String url=System.getenv("AGENT_MEMORY_JDBC_URL");if(url==null || !url.matches("jdbc:mysql://[^/]+/[^?]*_it(?:\\?.*)?"))throw new IllegalArgumentException("Dedicated _it DB required");r.add("agent.storage.jdbc-url",()->url);r.add("agent.storage.username",()->System.getenv("AGENT_MEMORY_DB_USER"));r.add("agent.storage.password",()->System.getenv().getOrDefault("AGENT_MEMORY_DB_PASSWORD",""));}
     @Autowired MysqlRunRepository runs;
@@ -31,11 +39,42 @@ class CompactionIntegrationTest {
     @Autowired PersonalMemoryStore memories;
     @Autowired ObjectMapper json;
     @Autowired DataSource source;
-    @MockBean MemoryModelPort model;
+    @Autowired LocalModel model;
+
+    @TestConfiguration
+    static class LocalModelConfiguration {
+        @Bean @Primary LocalModel compactionTestModel() { return new LocalModel(); }
+    }
+
+    private static final class LocalModel implements MemoryModelPort {
+        private volatile java.util.function.BiFunction<Map<String, ?>, CallControl, JsonNode> summarizer =
+                (data, control) -> null;
+
+        @Override public String version() { return "fixture-compact-v1"; }
+        @Override public JsonNode evaluate(String instruction, Map<String, ?> data, int maxTokens, CallControl control) {
+            return null;
+        }
+        @Override public JsonNode summarize(String instruction, Map<String, ?> data, int maxTokens, CallControl control) {
+            return summarizer.apply(data, control);
+        }
+    }
     // These storage fixtures own start/commit; the production recovery scanner must not race them.
     @MockBean com.tianmu.agent.runtime.RunService automaticRecovery;
     AccessScope owner;UUID session;JdbcTemplate db;
-    @BeforeEach void setup(){owner=new AccessScope("compact_"+UUID.randomUUID().toString().substring(0,12),"alice",Set.of());db=new JdbcTemplate(source);when(model.version()).thenReturn("fixture-compact-v1");when(model.summarize(anyString(),anyMap(),anyInt(),any())).thenAnswer(inv->{var data=inv.<Map<String,Object>>getArgument(1);@SuppressWarnings("unchecked")var messages=(List<MemoryTypes.Message>)data.get("messages");var result=json.createObjectNode();result.put("synopsis","讨论界面与记忆体系的改造");result.putArray("claims").addObject().put("type","rejected_option").put("text","用户要求避免遮挡视频").putArray("source_refs").add(messages.get(0).id().toString());result.putArray("pending_work").add("继续完善方案");return result;});}
+    @BeforeEach void setup() {
+        owner = new AccessScope("compact_" + UUID.randomUUID().toString().substring(0, 12), "alice", Set.of());
+        db = new JdbcTemplate(source);
+        model.summarizer = (data, control) -> {
+            @SuppressWarnings("unchecked")
+            var messages = (List<MemoryTypes.Message>) data.get("messages");
+            var result = json.createObjectNode();
+            result.put("synopsis", "讨论界面与记忆体系的改造");
+            result.putArray("claims").addObject().put("type", "rejected_option")
+                    .put("text", "用户要求避免遮挡视频").putArray("source_refs").add(messages.get(0).id().toString());
+            result.putArray("pending_work").add("继续完善方案");
+            return result;
+        };
+    }
     RunState next(){var run=runs.create("继续讨论界面布局，要求不要遮挡视频。".repeat(20),owner,session,UUID.randomUUID().toString(),null).run();session=run.sessionId;assertTrue(run.start());compaction.begin(run);return run;}
     void history(){for(int i=0;i<6;i++){var run=next();run.succeed(new Answer("这一轮已记录界面讨论结果，操作仍等待明确确认。".repeat(10),List.of()));}}
     void awaitJobs()throws Exception{long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(12);while(System.nanoTime()<until){runs.deliverOutbox();background.tick();if(db.queryForObject("SELECT COUNT(*) FROM agent_memory_projection WHERE tenant_id=? AND status='READY'",Integer.class,owner.tenantId())>0)return;Thread.sleep(20);}fail(db.queryForList("SELECT state,error_code FROM agent_memory_job WHERE tenant_id=?",owner.tenantId()).toString());}
@@ -54,7 +93,13 @@ class CompactionIntegrationTest {
         assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM agent_memory_projection WHERE tenant_id=? AND JSON_LENGTH(content_json)>0",Integer.class,owner.tenantId()));
     }
     @Test void sourceDeletionWhileSummaryIsBeingGeneratedRejectsLatePublication()throws Exception{
-        doAnswer(inv->{memories.reset(owner,"during-summary");var result=json.createObjectNode();result.put("synopsis","不应发布");result.putArray("claims");result.putArray("pending_work");return result;}).when(model).summarize(anyString(),anyMap(),anyInt(),any());
+        model.summarizer = (data, control) -> {
+            memories.reset(owner, "during-summary");
+            var result = json.createObjectNode().put("synopsis", "不应发布");
+            result.putArray("claims");
+            result.putArray("pending_work");
+            return result;
+        };
         history();long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(12);while(System.nanoTime()<until){runs.deliverOutbox();background.tick();if(db.queryForObject("SELECT COUNT(*) FROM agent_memory_job WHERE tenant_id=? AND state='CANCELLED'",Integer.class,owner.tenantId())>0)break;Thread.sleep(20);}
         assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM agent_memory_projection WHERE tenant_id=? AND status='READY'",Integer.class,owner.tenantId()));
         assertTrue(db.queryForObject("SELECT COUNT(*) FROM agent_memory_job WHERE tenant_id=? AND state='CANCELLED'",Integer.class,owner.tenantId())>0);
@@ -85,9 +130,37 @@ class CompactionIntegrationTest {
     }
     @Test void lostWorkerLeasePreventsAnyProviderDispatch()throws Exception{
         var reached=new CountDownLatch(1);var release=new CountDownLatch(1);var done=new CountDownLatch(1);var providerCalls=new java.util.concurrent.atomic.AtomicInteger();
-        doAnswer(inv->{try{reached.countDown();assertTrue(release.await(8,TimeUnit.SECONDS));inv.<com.tianmu.agent.runtime.control.CallControl>getArgument(3).beforeDispatch();providerCalls.incrementAndGet();var result=json.createObjectNode();result.put("synopsis","不应发出请求");result.putArray("claims");result.putArray("pending_work");return result;}finally{done.countDown();}}).when(model).summarize(anyString(),anyMap(),anyInt(),any());
-        history();runs.deliverOutbox();background.tick();assertTrue(reached.await(5,TimeUnit.SECONDS));
-        try{db.update("UPDATE agent_memory_job SET state='CANCELLED',lease_token=NULL WHERE tenant_id=? AND state='RUNNING'",owner.tenantId());}finally{release.countDown();}
+        model.summarizer = (data, control) -> {
+            try {
+                reached.countDown();
+                assertTrue(release.await(8, TimeUnit.SECONDS));
+                control.beforeDispatch();
+                providerCalls.incrementAndGet();
+                var result = json.createObjectNode().put("synopsis", "不应发出请求");
+                result.putArray("claims");
+                result.putArray("pending_work");
+                return result;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("Interrupted before the lease could be revoked", interrupted);
+            } finally {
+                done.countDown();
+            }
+        };
+        history();
+        try {
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
+            while (reached.getCount() != 0 && System.nanoTime() < until) {
+                runs.deliverOutbox();
+                background.tick();
+                reached.await(25, TimeUnit.MILLISECONDS);
+            }
+            assertEquals(0, reached.getCount(), () -> "No compaction reached the fake model: "
+                    + db.queryForList("SELECT state,error_code FROM agent_memory_job WHERE tenant_id=?", owner.tenantId()));
+            assertEquals(1, db.update("UPDATE agent_memory_job SET state='CANCELLED',lease_token=NULL WHERE tenant_id=? AND state='RUNNING'", owner.tenantId()));
+        } finally {
+            release.countDown();
+        }
         assertTrue(done.await(5,TimeUnit.SECONDS));assertEquals(0,providerCalls.get());assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM agent_memory_projection WHERE tenant_id=?",Integer.class,owner.tenantId()));
     }
 }
