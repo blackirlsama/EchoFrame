@@ -89,6 +89,32 @@ class AiFirstPreparationPlannerTest {
         assertEquals(22L, ResourceSelection.chosenCandidate(outcome.result.clarification(), "第二个").orElseThrow().videoId());
     }
 
+    @Test void aRecentVideoIsNotProofOfAnUnmatchedShortTitle() {
+        String query = "带cedar的那期，给我写份观众报告";
+        VideoSearchPort search = (request, owner, control) -> {
+            if (request.query().isEmpty()) return new VideoSearchPort.Page(VIDEOS, 2, false);
+            assertEquals("cedar", request.query());
+            return new VideoSearchPort.Page(List.of(), 0, false);
+        };
+        var unverified = run(query, null, MemoryTypes.View.empty(), report(List.of(22L)),
+                new AtomicReference<>(), new AtomicReference<>(), aiPolicy(), search);
+        assertEquals(VIDEOS, unverified.candidates());
+        assertEquals(Route.CLARIFY, unverified.result.route());
+        assertEquals("INVALID_VIDEO_MATCH", unverified.result.request().resolution().clarificationReason());
+        assertNull(unverified.spec());
+
+        var verified = run(query, null, MemoryTypes.View.empty(), report(List.of(21L)),
+                new AtomicReference<>(), new AtomicReference<>(), aiPolicy(), (request, owner, control) -> {
+                    assertEquals("cedar", request.query());
+                    return new VideoSearchPort.Page(List.of(
+                            new VideoSearchPort.Candidate("21", "Cedar 木工日记", 120_000, NOW)), 1, false);
+                });
+        assertEquals(Route.HARNESS, verified.result.route());
+        assertEquals(21L, verified.spec().conditions().get("video_id"));
+        var chosen = prepare("视频22，" + query, null, MemoryTypes.View.empty(), report(List.of()));
+        assertEquals(22L, chosen.spec().conditions().get("video_id"));
+    }
+
     @Test void hallucinatedCandidateIsRejectedEvenIfTheVideoExistsOutsideTheOwnedList() {
         var outcome = prepare("那支记录出个总结", null, MemoryTypes.View.empty(), report(List.of(23L)));
         assertEquals(Route.CLARIFY, outcome.result.route());
@@ -271,6 +297,49 @@ class AiFirstPreparationPlannerTest {
                 plan("comment-analysis", List.of(), Set.of(Source.COMMENT), DeliveryMode.QUICK_CHAT, "",
                         null, null, false, false));
         assertEquals(DanmakuTypes.ALL_TIME_START.toString(), undated.spec().conditions().get("start"));
+    }
+
+    @Test void vaguePublicationWindowNeedsBoundsWhileExplicitIntervalsAndTitleDatesStillWork() {
+        var guessed = plan("audience-report", List.of(), Set.of(Source.COMMENT), DeliveryMode.REPORT,
+                "", ONE_DAY, null, false, false);
+        var vague = prepare("视频21刚上线那几天，给我做个评论报告", null, MemoryTypes.View.empty(), guessed);
+        assertEquals(Route.CLARIFY, vague.result.route());
+        assertEquals("INVALID_TIME_RANGE", vague.result.request().resolution().clarificationReason());
+        assertNull(vague.spec());
+        assertEquals(Route.HARNESS, prepare("视频21刚上线那几天的评论，具体按昨天统计", null,
+                MemoryTypes.View.empty(), guessed).result.route());
+        assertEquals(Route.HARNESS, prepare("视频21刚发出来的头1天，做个评论报告", null,
+                MemoryTypes.View.empty(), guessed).result.route());
+        var noInterval = prepare("视频21，是昨天发布的那条，做个评论报告", null,
+                MemoryTypes.View.empty(), report(List.of()));
+        assertEquals(DanmakuTypes.ALL_TIME_START.toString(), noInterval.spec().conditions().get("start"));
+    }
+
+    @Test void freezesBothExplicitTextSourcesAndRespectsExcludedSources() {
+        var droppedDanmaku = plan("audience-report", List.of(), Set.of(Source.COMMENT, Source.VIDEO),
+                DeliveryMode.REPORT, "", ALL, null, false, false);
+        for (String scope : List.of("视频别看了，弹幕和评论都整理进报告", "评论弹幕都写进报告，评论弹幕别看视频")) {
+            var both = prepare("视频21，" + scope, null, MemoryTypes.View.empty(), droppedDanmaku);
+            assertEquals(Set.of(Source.COMMENT, Source.DANMAKU), both.spec().reading().sources(), scope);
+        }
+        var onlyComments = prepare("视频21，弹幕先别看，只看评论，写个报告", null, MemoryTypes.View.empty(),
+                plan("audience-report", List.of(), EnumSet.allOf(Source.class), DeliveryMode.REPORT,
+                        "", ALL, null, false, false));
+        assertEquals(Set.of(Source.COMMENT), onlyComments.spec().reading().sources());
+    }
+
+    @Test void verifiesRealProductDefectClaimsWithVideoByDefaultOnlyWhenAllowed() {
+        var proposal = plan("audience-report", List.of(), Set.of(Source.COMMENT, Source.DANMAKU),
+                DeliveryMode.REPORT, "商品质量", ALL, null, false, false);
+        String defectReport = "视频21做个报告，把商品的实际缺陷和大家开玩笑的留言区分一下";
+        assertEquals(EnumSet.allOf(Source.class), prepare(defectReport, null, MemoryTypes.View.empty(),
+                proposal).spec().reading().sources());
+        for (String restriction : List.of("，只用文字", "，别看原片", "，只看评论和弹幕", "，只看评弹")) {
+            assertEquals(Set.of(Source.COMMENT, Source.DANMAKU), prepare(defectReport + restriction, null,
+                    MemoryTypes.View.empty(), proposal).spec().reading().sources(), restriction);
+        }
+        assertEquals(Set.of(Source.COMMENT, Source.DANMAKU), prepare("视频21做个普通的吐槽总结报告", null,
+                MemoryTypes.View.empty(), proposal).spec().reading().sources());
     }
 
     @Test void optionalRecentVideoOutageLetsOrdinaryChatContinueAndVideoWorkAskForAnId() {

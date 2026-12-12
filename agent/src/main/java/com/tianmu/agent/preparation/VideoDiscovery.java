@@ -11,12 +11,18 @@ import java.util.regex.Pattern;
 public final class VideoDiscovery {
     private VideoDiscovery(){}
     private static final String EPISODE = "(?:这期|那期|这条|那条|这个|那个|本期)";
+    private static final Pattern SHORT_LATIN_TITLE = Pattern.compile(
+            "(?:^|[，,。；;：:\\n]|(?:就|看|带|叫|搜))\\s*([a-zA-Z]{3,16})\\s*的?\\s*" + EPISODE);
     private static final String ACTION = "(?:测试|测|讲|拍|做)";
     private static final String NUMBERED_ACTION = "\\p{IsHan}{1,12}[0-9零〇一二两三四五六七八九十百千万亿]{1,12}\\s*\\p{IsHan}{1,4}?";
     private static final Pattern PURE_EPISODE = Pattern.compile("^第[0-9零〇一二两三四五六七八九十百千万亿]{1,8}[集期话回章篇部季]$");
     private static final Pattern EPISODE_IN_TEXT = Pattern.compile("第[0-9零〇一二两三四五六七八九十百千万亿]{1,8}[集期话回章篇部季]");
     private static final Pattern EPISODE_MARKER = Pattern.compile("(?:\\s*[-—–|:：·•/,，]?\\s*)?第[0-9零〇一二两三四五六七八九十百千万亿]{1,8}[集期话回章篇部季].*$");
     private static final Pattern LEADING_BRACKET_TAG = Pattern.compile("^(?:【[^】]{1,40}】|\\[[^\\]]{1,40}\\])\\s*");
+    public static Optional<String> shortLatinTitle(String text) {
+        var title = SHORT_LATIN_TITLE.matcher(text);
+        return title.find() ? Optional.of(title.group(1)) : Optional.empty();
+    }
     public static boolean requiresSelection(String text){
         if(AudienceReportTask.isImpureOrNonReport(text))return false;
         return AudienceReportTask.requested(text)

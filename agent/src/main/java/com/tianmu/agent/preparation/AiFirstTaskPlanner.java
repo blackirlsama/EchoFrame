@@ -89,6 +89,9 @@ final class AiFirstTaskPlanner {
             if (explicit == null && matched.size() > 1)
                 return clarify(recognition, ResourceSelection.candidateQuestion(matched.stream().map(available::get).toList(), false),
                         "AMBIGUOUS_TARGET");
+            if (explicit == null && !context.matchingPage() && !context.filteredCandidates()
+                    && VideoDiscovery.shortLatinTitle(input.query()).isPresent())
+                return clarify(recognition, "没能从片单确认你说的那期，请提供完整片名或视频号。", "INVALID_VIDEO_MATCH");
         }
 
         var target = target(input, context, explicit, matched, available, plan.continuePriorFocus());
@@ -125,12 +128,19 @@ final class AiFirstTaskPlanner {
         if (plan.sources().isEmpty())
             return clarify(recognition, "你想看评论、弹幕还是视频画面？", "MISSING_SOURCES");
         long id = target.id();
-        var sources = refreshSources(input, plan, id);
+        boolean report = plan.deliveryMode() == DeliveryMode.REPORT;
+        var inheritedSources = refreshSources(input, plan, id);
+        Set<Source> sources;
+        try {
+            sources = AnalysisSourceSelection.confirmPlannedSources(input.query(), inheritedSources, report);
+        } catch (AgentException invalid) {
+            if (!"AMBIGUOUS_ANALYSIS_SOURCES".equals(invalid.code())) throw invalid;
+            return clarify(recognition, invalid.getMessage(), invalid.code());
+        }
         boolean text = sources.contains(Source.COMMENT) || sources.contains(Source.DANMAKU);
         if (text && !input.scope().videoIds().contains(id))
             throw new AgentException("FORBIDDEN", "Feedback access requires author permission for the selected video");
 
-        boolean report = plan.deliveryMode() == DeliveryMode.REPORT;
         PlanPlaybackRange playback;
         try {
             playback = sources.contains(Source.VIDEO) ? playback(input, plan, target, report, durationLookup) : null;
@@ -145,7 +155,8 @@ final class AiFirstTaskPlanner {
                 plan.forceReanalysis(), plan.reportFocus(), sources.contains(Source.VIDEO) && plan.forceVideoRefresh(), screenTextOnly);
         var provenance = new LinkedHashMap<String, String>();
         provenance.put("video_id", target.provenance());
-        provenance.put("sources", sources.equals(plan.sources()) ? "ai_planner" : "prior_focus_refresh");
+        provenance.put("sources", !sources.equals(inheritedSources) ? "reading_scope_policy"
+                : sources.equals(plan.sources()) ? "ai_planner" : "prior_focus_refresh");
         if (report) provenance.put("report_template", "skill_default");
         if (!text) {
             var fields = new LinkedHashMap<String, Object>();
@@ -235,6 +246,8 @@ final class AiFirstTaskPlanner {
             throw new IllegalArgumentException("Missing end of feedback interval");
         var now = input.requestedAt().atZone(DanmakuTypes.ZONE).toLocalDateTime().withNano(0);
         var requested = requestedFeedbackRange(text, input.businessDate(), now, id, hasPlayback);
+        if (requested == null && !TaskTimeText.hasAllTime(text) && TaskTimeText.hasVaguePublicationWindow(text))
+            throw new IllegalArgumentException("Missing bounds for publication-relative feedback interval");
         boolean explicit = candidate != null && candidate.mode() == TimeMode.EXPLICIT;
         if (requested != null && !explicit)
             throw new IllegalArgumentException("Planner omitted the requested feedback interval");

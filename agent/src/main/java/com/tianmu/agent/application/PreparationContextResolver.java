@@ -65,6 +65,13 @@ public final class PreparationContextResolver {
                 && input.owner().readableVideoIds().stream().noneMatch(id -> id.toString().equals(prior.referenceVideoId())))
             memory = new MemoryTypes.View(memory.version(), "", List.of(), true, page, null, memory.persistent());
         var discovery = VideoDiscovery.request(input.query(), input.businessDate());
+        var shortTitle = VideoDiscovery.shortLatinTitle(input.query());
+        if (shortTitle.isPresent()) {
+            String title = shortTitle.get();
+            discovery = Optional.of(discovery.map(filter ->
+                    new VideoSearchPort.Search(title, filter.startDate(), filter.endDate(), filter.offset(), filter.limit()))
+                    .orElseGet(() -> new VideoSearchPort.Search(title, null, null, 0, 5)));
+        }
         boolean matchingPage = page != null && (discovery.isEmpty() || discovery.get().startDate() == null
                 && pageMatches(page, discovery.get().query()));
         var empty = new VideoSearchPort.Page(List.of(), 0, false);

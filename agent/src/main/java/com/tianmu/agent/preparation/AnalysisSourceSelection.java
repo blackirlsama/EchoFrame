@@ -45,6 +45,58 @@ public final class AnalysisSourceSelection {
             "报告|复盘|网页|简报|专题|系统.{0,6}盘|系统.{0,6}理|归归类|捋个明白|盘一[盘遍下]|梳理(?:一下|清楚|明白)|归拢|整理一?份|整一页");
     private static final Pattern QUICK_CHAT_SIGNAL = Pattern.compile(
             "简单回|回我两句|一两句话|几句话|大概情况就行|翻[两三几]条|大概有?多少人|大概占了多少|有多少人提到|有没有(?:人|大家)?(?:吐槽|觉得|提到)|是不是混了|用一两句话说说");
+    private static final String SOURCE_NEGATION = "(?:别|不要|不用|不需要|不必|无需|不)(?:再)?(?:看|读|分析)";
+    private static final Pattern FRONTED_SOURCE_EXCLUSION = Pattern.compile(
+            "(视频画面|视频|画面|原片|原视频|评论区?|弹幕)\\s*(?:先|暂时|就)?\\s*(" + SOURCE_NEGATION
+                    + ")[了吧啊]?(?=\\s*(?:$|[，,。；;！？!?\\n]))");
+    private static final Pattern BARE_VIDEO_EXCLUSION = Pattern.compile(
+            "(" + SOURCE_NEGATION + ")\\s*视频(?![0-9]*(?:的)?(?:评论|弹幕|留言|反馈))[呢了吧啊]?(?=$|[\\s，,。；;！？!?])");
+    private static final String ONLY = "(?:(?:只|仅|单)(?:看|分析|读取|读|统计|想?看|要)|光(?:看|从|靠|分析|读|查|统计|要)|只(?:从|靠))";
+    private static final Pattern SOURCE_ONLY = Pattern.compile(ONLY
+            + "[^，,。；;：:！？!?\\n]{0,12}?(?:评论|弹幕|留言|评弹|原片|画面|视频)");
+    private static final Pattern TEXT_SOURCE_EXCLUSION = Pattern.compile(
+            "(?:" + SOURCE_NEGATION + "|排除|去掉)\\s*(?:评论|弹幕|留言)");
+    private static final Pattern EXPLICIT_TEXT_ONLY = Pattern.compile("(?:只|仅)(?:看|读|用|分析)(?:文本|文字)");
+    private static final Pattern VIDEO_REMOVAL = Pattern.compile("(?:排除|去掉|跳过)\\s*(?:视频画面|原片|原视频|画面|镜头)");
+    private static final Pattern TEXT_SCOPE_ALIAS = Pattern.compile("(" + ONLY + ")\\s*(留言|评弹)");
+    private static final Pattern SUBSTANTIVE_DEFECT = Pattern.compile(
+            "(?:产品|商品|实物).{0,10}(?:真实|真正|实际|确实).{0,6}(?:缺陷|缺点|硬伤|故障|问题)");
+    private static final Pattern JOKES = Pattern.compile("玩梗|调侃|段子|开玩笑|抖机灵");
+    private static final Pattern DISTINGUISH = Pattern.compile("区分|分开|分清|分出来|别算|别把|不要把|排除|过滤");
+    private static final Pattern QUOTED_SCOPE = Pattern.compile("[“『「《][^”』」》]*[”』」》]|\"[^\"\\r\\n]*\"");
+
+    /** Confirm explicit reading boundaries and the narrowly scoped original-video default. */
+    static Set<AnalysisContract.Source> confirmPlannedSources(
+            String text, Set<AnalysisContract.Source> planned, boolean report) {
+        String scope = QUOTED_SCOPE.matcher(stripMixedSecondaryClauses(stripReportNegation(text))).replaceAll(" ");
+        scope = FRONTED_SOURCE_EXCLUSION.matcher(scope).replaceAll("$2$1");
+        scope = BARE_VIDEO_EXCLUSION.matcher(scope).replaceAll("$1原片");
+        scope = EXPLICIT_TEXT_ONLY.matcher(scope).replaceAll("不看原片");
+        scope = VIDEO_REMOVAL.matcher(scope).replaceAll("不看原片");
+        scope = INCLUSIVE_ONLY.matcher(scope).replaceAll("");
+        scope = TEXT_SCOPE_ALIAS.matcher(scope).replaceAll(match ->
+                match.group(1) + (match.group(2).equals("留言") ? "评论" : "评论和弹幕"));
+        boolean only = SOURCE_ONLY.matcher(scope).find();
+        boolean excludesVideo = VIDEO_EXCLUSION.matcher(scope).find();
+        boolean bothTextSources = scope.contains("评论") && scope.contains("弹幕");
+        boolean excludesText = TEXT_SOURCE_EXCLUSION.matcher(scope).find();
+        boolean explicit = only || excludesVideo || bothTextSources || ALL_SOURCES.matcher(scope).find() || excludesText;
+        var selected = explicit ? select(scope, new AnalysisContract(planned, report)).sources() : planned;
+        if (excludesVideo && !only && !excludesText) {
+            var withPlannedText = EnumSet.copyOf(selected);
+            planned.stream().filter(source -> source != VIDEO).forEach(withPlannedText::add);
+            selected = withPlannedText;
+        }
+        boolean defaultVideo = report && (selected.contains(COMMENT) || selected.contains(DANMAKU))
+                && SUBSTANTIVE_DEFECT.matcher(scope).find() && JOKES.matcher(scope).find()
+                && DISTINGUISH.matcher(scope).find();
+        if ((planned.contains(VIDEO) || defaultVideo) && !only && !excludesVideo && !selected.contains(VIDEO)) {
+            var withVideo = EnumSet.copyOf(selected);
+            withVideo.add(VIDEO);
+            return withVideo;
+        }
+        return selected;
+    }
     public static boolean mentions(String text) { return text.contains("评论") || text.contains("弹幕") || ALL_SOURCES.matcher(text).find() || VIDEO_WORDS.matcher(text).find() || ADD_VIDEO.matcher(text).find(); }
     public static boolean mentionsVideo(String text) { return text != null && (VIDEO_WORDS.matcher(text).find() || ADD_VIDEO.matcher(text).find()); }
     public static boolean explicitlyDeclinesReport(String text) { return text != null && EXPLICIT_NO_REPORT.matcher(text).find(); }
@@ -120,7 +172,7 @@ public final class AnalysisSourceSelection {
                     && clause.matches("(?s).*(?:(?:观众|网友|大家|粉丝)原话|(?:观众|真实|评论区)声音|留言).*"))
                 mentioned.add(COMMENT);
             if (mentioned.isEmpty()) continue;
-            if(clause.matches("(?s).*(?:(?:只|仅|单)(?:看|分析|读取|读|统计|想?看|要)|光(?:看|从|靠|分析|读|查|统计|要)|只(?:从|靠)).*")) {
+            if(clause.matches("(?s).*" + ONLY + ".*")) {
                 only=true;positive.clear();excluded.addAll(EnumSet.allOf(AnalysisContract.Source.class));
             }
             if (negative) {
