@@ -148,6 +148,10 @@ public final class FeedbackAnalysisService {
                 com.tianmu.agent.harness.trace.TraceAttributes.apply(io.opentelemetry.api.trace.Span.current(),Map.of("analysis.work_id",work.id().toString(),"analysis.batch_ordinal",work.ordinal(),
                         "analysis.work_kind",work.kind().name(),"execution.attempt",work.attempts(),"execution.retry_count",Math.max(0,work.attempts()-1)));
                 Input stored=objects.get(work.input(),Input.class);
+                if(hasUnknownTopicCorrection(stored) && work.attempts()>Math.min(2,attemptCeiling(j))){
+                    input=stored;
+                    throw new AgentException("INVALID_ANALYSIS","The assignment correction attempt is exhausted");
+                }
                 if(reranked(j.request())){
                     input=stored;
                     if(work.kind()==WorkKind.MERGE){
@@ -219,14 +223,23 @@ public final class FeedbackAnalysisService {
                 retryIncompleteReport(observed,work,input,token,e);
                 return Optional.of(e);
             }
+            boolean unknownTopic = FeedbackPlanner.ASSIGNMENT_UNKNOWN_TOPIC.equals(e.correction().issue())
+                    || hasUnknownTopicCorrection(input);
+            int ceiling = unknownTopic ? Math.min(2,attemptCeiling(observed)) : attemptCeiling(observed);
             boolean retried=false;
             if(token.cancelled())store.cancel(id);
-            else if(work!=null && input!=null && work.attempts()<attemptCeiling(observed)){
-                retried=store.retry(work,e.code(),retryAt(work),attemptCeiling(observed),
-                        objects.put(id,new Input(input.kind(),input.groups(),input.children(),input.video(),nextCorrection(input,e.correction()),input.knownTopics(),input.rerankDegraded(),input.reportFocus(),input.videoTitle())));
-                if(!retried)store.fail(id,e.code());
+            else {
+                if(work!=null && input!=null && work.attempts()<ceiling){
+                    Instant availableAt = retryAt(work);
+                    if(!unknownTopic || availableAt.isBefore(observed.deadline()))
+                        retried=store.retry(work,e.code(),availableAt,ceiling,
+                                objects.put(id,new Input(input.kind(),input.groups(),input.children(),input.video(),nextCorrection(input,e.correction()),input.knownTopics(),input.rerankDegraded(),input.reportFocus(),input.videoTitle())));
+                }
+                if(!retried){
+                    if(unknownTopic && work!=null)store.transitionClaim(work,Phase.FAILED,e.code());
+                    else store.fail(id,e.code());
+                }
             }
-            else store.fail(id,e.code());
             com.tianmu.agent.evaluation.admission.EvaluationFeeGate.feedbackFailed(e.code(),diagnosticReason(e),diagnosticStage(work),retried);
             return Optional.of(e);
         } catch(AgentException e) {
@@ -251,8 +264,9 @@ public final class FeedbackAnalysisService {
             boolean reportTransient=rerankedJob && work!=null && input!=null && (waitTimeout
                     || work.kind()==WorkKind.CLASSIFY && Set.of("MODEL_UNAVAILABLE","MODEL_ERROR").contains(e.code()));
             boolean boundedTransient=reportTransient || quickWaitTimeout;
-            int attemptCeiling=quickWaitTimeout?Math.min(2,governance.maxAttempts()):attemptCeiling(j);
-            var plan=work!=null && (fault!=null && !boundedTransient
+            boolean correctionAttempt = hasUnknownTopicCorrection(input);
+            int attemptCeiling=quickWaitTimeout || correctionAttempt?Math.min(2,attemptCeiling(j)):attemptCeiling(j);
+            var plan=work!=null && (!correctionAttempt || work.attempts()<attemptCeiling) && (fault!=null && !boundedTransient
                     || boundedTransient && work.attempts()<attemptCeiling && remaining>0)
                     ? com.tianmu.agent.evaluation.admission.EvaluationFeeGate.planAnalysisRetry(
                             fault,dispatchCall,work.attempts(),attemptCeiling,remaining)
@@ -311,6 +325,8 @@ public final class FeedbackAnalysisService {
             if(token.cancelled())store.cancel(id);
             else if(j!=null && Set.of("UNAUTHORIZED","AUTH_CONTEXT_EXPIRED","AUTHORIZATION_EXPIRED").contains(e.code()))
                 store.phase(id,reranked(j.request()) && observed!=null?observed.version():j.version(),Phase.WAITING_AUTH);
+            else if(correctionAttempt && work!=null && work.attempts()>=attemptCeiling)
+                store.transitionClaim(work,Phase.FAILED,e.code());
             else if(quickWaitTimeout){
                 // Re-queue ONLY the batch that timed out and keep the original batch input, so every
                 // batch already marked COMPLETE stays complete and is never sent to the model again.
@@ -330,7 +346,7 @@ public final class FeedbackAnalysisService {
             }
             else if(work!=null && plan!=null){
                 if(plan.retryable()){
-                    if(store.retry(work,e.code(),Instant.now().plusMillis(plan.delayMillis()),plan.maxAttempts()))
+                    if(store.retry(work,e.code(),Instant.now().plusMillis(plan.delayMillis()),Math.min(attemptCeiling,plan.maxAttempts())))
                         return Optional.of(e);
                     // The grant was recorded before the enqueue; if the fence refused it, seal the
                     // envelope too so the unused grant cannot authorise a later unrelated attempt.
@@ -341,8 +357,8 @@ public final class FeedbackAnalysisService {
                 else store.fail(id,plan.reason());
             }
             else if(work!=null && Set.of("MODEL_UNAVAILABLE","MODEL_ERROR","MODEL_CALL_TIMEOUT","INVALID_ANALYSIS","BUSINESS_TIMEOUT","BUSINESS_UNAVAILABLE","OBJECT_STORE_UNAVAILABLE","STORAGE_UNAVAILABLE").contains(e.code())){
-                var schedule=durableSchedule(work.attempts(),governance.maxAttempts(),governance.retryStepSeconds(),governance.retryMaxDelaySeconds(),null,remaining);
-                if(schedule.retryable())store.retry(work,e.code(),Instant.now().plusMillis(schedule.waitMillis()),governance.maxAttempts());
+                var schedule=durableSchedule(work.attempts(),attemptCeiling,governance.retryStepSeconds(),governance.retryMaxDelaySeconds(),null,remaining);
+                if(schedule.retryable())store.retry(work,e.code(),Instant.now().plusMillis(schedule.waitMillis()),attemptCeiling);
                 else store.fail(id,schedule.reason());
             }
             else store.fail(id,e.code());
@@ -550,6 +566,10 @@ public final class FeedbackAnalysisService {
     }
     private int attemptCeiling(FeedbackJobStore.Job job){
         return job!=null && reranked(job.request())?Math.min(2,governance.maxAttempts()):governance.maxAttempts();
+    }
+    private static boolean hasUnknownTopicCorrection(Input input){
+        return input!=null && input.correction()!=null
+                && FeedbackPlanner.ASSIGNMENT_UNKNOWN_TOPIC.equals(input.correction().issue());
     }
     /**
      * One durable retry decision: how long to wait, whether the entry may be retried at all, and the

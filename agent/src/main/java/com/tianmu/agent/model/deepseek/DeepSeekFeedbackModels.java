@@ -86,7 +86,7 @@ public final class DeepSeekFeedbackModels implements FeedbackModels {
             while(assignments.hasNext()){
                 var entry=assignments.next();var value=entry.getValue();
                 if(!value.isTextual())throw new IllegalArgumentException("ASSIGNMENT_NOT_TEXT");
-                if(!members.containsKey(value.asText()))throw new IllegalArgumentException("ASSIGNMENT_UNKNOWN_TOPIC");
+                if(!members.containsKey(value.asText()))throw new IllegalArgumentException(FeedbackPlanner.ASSIGNMENT_UNKNOWN_TOPIC);
                 members.get(value.asText()).add(entry.getKey());
             }
             var out=new ArrayList<Proposal>();
@@ -104,9 +104,11 @@ public final class DeepSeekFeedbackModels implements FeedbackModels {
         } catch(Exception invalid){
             String reason=Set.of("INVALID_SCHEMA","TOPIC_LIMIT_EXCEEDED","ROW_NOT_OBJECT","SELECTION_SHAPE",
                     "SELECTION_ELEMENT_TYPE","ROW_FIELD_COUNT","ROW_COUNTER_TYPE","ROW_FIELD_TYPE",
-                    "DUPLICATE_TOPIC_KEY","ASSIGNMENT_NOT_TEXT","ASSIGNMENT_UNKNOWN_TOPIC")
+                    "DUPLICATE_TOPIC_KEY","ASSIGNMENT_NOT_TEXT",FeedbackPlanner.ASSIGNMENT_UNKNOWN_TOPIC)
                     .contains(Objects.toString(invalid.getMessage(),""))?invalid.getMessage():"INVALID_TOPIC_OR_ASSIGNMENT";
             com.tianmu.agent.harness.trace.TraceAttributes.apply(io.opentelemetry.api.trace.Span.current(),Map.of("model.validation_error",reason));
+            if(!hostCounters && FeedbackPlanner.ASSIGNMENT_UNKNOWN_TOPIC.equals(reason))
+                throw FeedbackPlanner.assignmentUnknownTopic();
             throw new AgentException("INVALID_ANALYSIS","Provider analysis validation failed: "+reason+" (max_topics="+maxTopics+")");
         }
     }
@@ -428,11 +430,17 @@ public final class DeepSeekFeedbackModels implements FeedbackModels {
         if("TOPIC_LIMIT_EXCEEDED".equals(c.issue())){
             correction.put("instruction","上一轮本批实际分配的主题超过 "+FeedbackSynthesis.MAX_TOPICS+" 个上限；请合并零散或相近主题，确保本批实际使用的有效主题总数不超过 "+FeedbackSynthesis.MAX_TOPICS+" 个，未在本批使用的 known_topics 不要输出，并确保本批全部输入 ID 不重不漏。");
         }
+        boolean unknownTopic = FeedbackPlanner.ASSIGNMENT_UNKNOWN_TOPIC.equals(c.issue());
+        if(unknownTopic){
+            correction.clear();
+            correction.put("issue",c.issue());
+            correction.put("instruction","请重做本批完整结果。assignments 使用的每个主题键都必须在本轮 topics 中定义一次，即使该键来自 known_topics。每个本批输入 ID 必须且只能分配一次。");
+        }
         payload.put("correction",Collections.unmodifiableMap(correction));
         for(int detail=0;;detail++){
             try { return prompts.trace("feedback.analysis","CORRECTION",instruction,List.of(),()->client.complete(config.analysisModel(),client.messages(instruction,payload),config.analysisMaxTokens(),control,true)); }
             catch(AgentException tooLarge){
-                if(!"MODEL_CONTEXT_TOO_LARGE".equals(tooLarge.code()) || detail==2)throw tooLarge;
+                if(unknownTopic || !"MODEL_CONTEXT_TOO_LARGE".equals(tooLarge.code()) || detail==2)throw tooLarge;
                 // Both messages and the full provider envelope are guarded before any network call or model charge.
                 // Keep all source/video facts; reduce optional diagnostics, then regenerate from the original input.
                 if(detail==0)payload.put("correction",Map.of("issue",c.issue()));else payload.remove("correction");

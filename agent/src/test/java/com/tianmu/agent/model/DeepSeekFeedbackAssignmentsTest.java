@@ -55,6 +55,26 @@ class DeepSeekFeedbackAssignmentsTest {
         for(String assignments:List.of("{\"G1\":[\"T1\",\"T2\"]}","{\"G1\":\"T99\"}"))
             assertEquals("INVALID_ANALYSIS",assertThrows(AgentException.class,()->analyze(assignments,input())).code());
     }
+    @Test void undeclaredCatalogTopicRequiresACompleteCorrectedBatch() throws Exception {
+        var base = input();
+        var known = new Topic("T9", "prior topic", "prior evidence", "", List.of("prior:T9"), 3, 0);
+        var failure = assertThrows(AgentException.class, () -> analyze("{\"G1\":\"T1\",\"G2\":\"T9\"}",
+                new Input(base.kind(), base.groups(), List.of(known), null)));
+        assertEquals("INVALID_ANALYSIS", failure.code());
+        assertTrue(failure.getMessage().contains(FeedbackPlanner.ASSIGNMENT_UNKNOWN_TOPIC));
+
+        var correction = new Correction(List.of(), List.of(), List.of(), List.of(),
+                FeedbackPlanner.ASSIGNMENT_UNKNOWN_TOPIC);
+        var corrected = new Input(base.kind(), base.groups(), List.of(known), null, correction);
+        var proposals = analyze("{\"G1\":\"T1\",\"G2\":\"T1\"}", corrected);
+        assertEquals(List.of("G1", "G2"), proposals.get(0).members());
+        var capture = org.mockito.ArgumentCaptor.forClass(Map.class);
+        verify(client, times(2)).messages(anyString(), capture.capture());
+        var retry = json.valueToTree(capture.getValue()).path("correction");
+        assertEquals(FeedbackPlanner.ASSIGNMENT_UNKNOWN_TOPIC, retry.path("issue").asText());
+        assertTrue(retry.path("instruction").asText().contains("即使该键来自 known_topics"));
+        assertTrue(retry.path("instruction").asText().contains("每个本批输入 ID 必须且只能分配一次"));
+    }
     @Test void correctionCarriesAssignmentsAndMissingIdsWithoutRepeatingRejectedProse()throws Exception {
         var base=input();var correction=new Correction(List.of(new Proposal("T1","topic","observed","",List.of("G1"))),List.of("G2"),List.of(),List.of());
         analyze("{\"G1\":\"T1\",\"G2\":\"T1\"}",new Input(base.kind(),base.groups(),base.children(),null,correction));

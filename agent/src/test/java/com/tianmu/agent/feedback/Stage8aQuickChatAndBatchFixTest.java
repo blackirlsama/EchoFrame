@@ -612,6 +612,54 @@ class Stage8aQuickChatAndBatchFixTest {
         return calls.entrySet().stream().filter(e -> e.getKey().contains(marker)).findFirst().orElseThrow().getValue();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"corrected", "still_undeclared", "new_validation_error"})
+    void unknownTopicReceivesOneCorrectionWithoutRepeatingAcceptedBatches(String outcome) {
+        var store = new MemoryFeedbackJobStore();
+        var calls = new LinkedHashMap<String, Integer>();
+        var models = new FeedbackModels() {
+            public String modelName() { return "correction-fixture"; }
+            public String policyHash() { return "correction-fixture-h1"; }
+            public List<Proposal> analyze(Input input, CallControl control) {
+                String key = input.groups().stream().map(Group::text).sorted().toList().toString();
+                int attempt = calls.merge(key, 1, Integer::sum);
+                if (key.contains("第3条评论")) {
+                    if (attempt == 1) {
+                        assertNull(input.correction());
+                        throw FeedbackPlanner.assignmentUnknownTopic();
+                    }
+                    assertEquals(FeedbackPlanner.ASSIGNMENT_UNKNOWN_TOPIC, input.correction().issue());
+                    assertEquals(1, input.correction().round());
+                    if (outcome.equals("still_undeclared")) throw FeedbackPlanner.assignmentUnknownTopic();
+                    if (outcome.equals("new_validation_error")) throw new AgentException("INVALID_ANALYSIS", "fixture");
+                }
+                return List.of(new Proposal("T1", "原料建议", "观众讨论原料。", "",
+                        input.groups().stream().map(Group::id).toList()));
+            }
+        };
+        var execution = new FeedbackPolicy(67108864, 24000, 2, 2000, 16000000, Duration.ofHours(1), Duration.ofSeconds(30));
+        var service = new FeedbackAnalysisService(store, newObjects(), snapshotOf(sixCommentUnits()), models,
+                execution, governance(3, 0));
+        service.clock(Clock.fixed(fixedAt, DanmakuTypes.ZONE));
+        var request = quickRequest();
+        var job = service.submit(UUID.randomUUID(), owner, request, null);
+        for (int i = 0; i < 60 && MemoryFeedbackJobStore.active(store.get(job.id()).phase()); i++) service.advance(job.id());
+
+        assertEquals(1, batchCalls(calls, "第1条评论"));
+        assertEquals(2, batchCalls(calls, "第3条评论"));
+        if (outcome.equals("corrected")) {
+            assertEquals(Phase.READY, store.get(job.id()).phase());
+            assertEquals(1, batchCalls(calls, "第5条评论"));
+            var asset = service.asset(job.id(), owner, request);
+            var topic = service.topics(asset).get(0);
+            var originals = service.read(asset, "originals", topic.id(), 0, 10);
+            assertEquals(6, ((Number) originals.get("total")).intValue());
+        } else {
+            assertEquals(Phase.FAILED, store.get(job.id()).phase());
+            assertEquals(2, calls.size());
+        }
+    }
+
     @Test
     void quickChatWaitTimeoutStopsAtTwoAttemptsEvenWhenRuntimeAllowsThree() {
         var store = new MemoryFeedbackJobStore();

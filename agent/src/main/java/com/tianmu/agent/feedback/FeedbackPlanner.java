@@ -18,6 +18,12 @@ public final class FeedbackPlanner {
     public FeedbackPlanner(FeedbackObjects objects,FeedbackPolicy policy){this.objects=objects;this.policy=policy;}
     static final int QUICK_CHAT_MAX_GROUPS = 320;
     private static final int QUICK_CHAT_GROUP_ID_LIMIT = 1_000;
+    public static final String ASSIGNMENT_UNKNOWN_TOPIC = "ASSIGNMENT_UNKNOWN_TOPIC";
+    public static AgentException assignmentUnknownTopic() {
+        return new FeedbackCorrectionException(
+                new Correction(List.of(), List.of(), List.of(), List.of(), ASSIGNMENT_UNKNOWN_TOPIC));
+    }
+
     public static AgentException topicLimitExceeded(List<Proposal> previousTopics, int maxTopics) {
         return new FeedbackCorrectionException(
                 new Correction(previousTopics == null ? List.of() : previousTopics, List.of(), List.of(), List.of(), "TOPIC_LIMIT_EXCEEDED"),
