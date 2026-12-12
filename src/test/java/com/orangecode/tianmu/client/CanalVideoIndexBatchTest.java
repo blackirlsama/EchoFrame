@@ -45,37 +45,63 @@ class CanalVideoIndexBatchTest {
     @Test
     void acknowledgesReplayedBatchOnlyAfterBothVideoWritesSucceed() {
         var unavailable = new IllegalStateException("index unavailable");
+        var warmup = mock(FeedbackVectorWork.class);
+        when(vectorWork.getIfAvailable()).thenReturn(warmup);
         when(videos.save(argThat(video -> video.getId() == 99L)))
                 .thenThrow(unavailable)
                 .thenAnswer(call -> call.getArgument(0));
-        var batch = new Message(BATCH_ID, List.of(
+        var entries = List.of(
                 videoEvent(CanalEntry.EventType.INSERT, 98L),
-                videoEvent(CanalEntry.EventType.INSERT, 99L)));
+                videoEvent(CanalEntry.EventType.INSERT, 99L));
+        var batch = new Message(BATCH_ID, entries);
 
         assertSame(unavailable, assertThrows(IllegalStateException.class, () -> client.processBatch(batch)));
         verify(connector, never()).ack(BATCH_ID);
+        verifyNoInteractions(warmup);
 
-        client.processBatch(batch);
+        long replayBatchId = BATCH_ID + 1;
+        client.processBatch(new Message(replayBatchId, entries));
 
-        var order = inOrder(videos, connector);
+        var order = inOrder(videos, warmup, connector);
         order.verify(videos).save(argThat(video -> video.getId() == 98L));
         order.verify(videos).save(argThat(video -> video.getId() == 99L));
         order.verify(connector).rollback(BATCH_ID);
         order.verify(videos).save(argThat(video -> video.getId() == 98L));
         order.verify(videos).save(argThat(video -> video.getId() == 99L));
+        order.verify(warmup).changed(98L);
+        order.verify(warmup).changed(99L);
+        order.verify(connector).ack(replayBatchId);
+        verifyNoMoreInteractions(warmup, connector);
+    }
+
+    @Test
+    void incompleteVideoRowDoesNotBlockTheNextVideoWrite() {
+        var partialUpdate = videoEvent(CanalEntry.EventType.UPDATE, 98L,
+                List.of(column("title", "renamed video")));
+        var batch = new Message(BATCH_ID, List.of(partialUpdate, videoEvent(CanalEntry.EventType.INSERT, 99L)));
+
+        client.processBatch(batch);
+
+        var order = inOrder(videos, connector);
+        order.verify(videos).save(argThat(video -> video.getId() == 99L));
         order.verify(connector).ack(BATCH_ID);
-        verifyNoMoreInteractions(connector);
+        verifyNoMoreInteractions(videos, connector);
     }
 
     private CanalEntry.Entry videoEvent(CanalEntry.EventType type, long videoId) {
+        return videoEvent(type, videoId, List.of(
+                column("user_id", "1"), column("title", "sample video"),
+                column("create_time", "2026-01-01 12:00:00"), column("duration", "42"),
+                column("file_url", "sample.mp4"), column("cover_url", "sample.png")));
+    }
+
+    private CanalEntry.Entry videoEvent(CanalEntry.EventType type, long videoId, List<CanalEntry.Column> fields) {
         var row = CanalEntry.RowData.newBuilder();
+        var id = column("video_id", Long.toString(videoId));
         if (type == CanalEntry.EventType.DELETE) {
-            row.addBeforeColumns(column("video_id", Long.toString(videoId)));
+            row.addBeforeColumns(id);
         } else {
-            row.addAllAfterColumns(List.of(
-                    column("video_id", Long.toString(videoId)), column("user_id", "1"),
-                    column("title", "sample video"), column("create_time", "2026-01-01 12:00:00"),
-                    column("duration", "42"), column("file_url", "sample.mp4"), column("cover_url", "sample.png")));
+            row.addAfterColumns(id).addAllAfterColumns(fields);
         }
         return CanalEntry.Entry.newBuilder()
                 .setEntryType(CanalEntry.EntryType.ROWDATA)
