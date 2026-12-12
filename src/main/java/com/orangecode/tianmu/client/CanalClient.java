@@ -14,6 +14,7 @@ import com.orangecode.tianmu.esdao.VideoEsDao;
 import com.orangecode.tianmu.model.es.UserEs;
 import com.orangecode.tianmu.model.es.VideoEs;
 
+import cn.hutool.core.date.DateException;
 import cn.hutool.core.date.DateUtil;
 import jakarta.annotation.Resource;
 import lombok.AllArgsConstructor;
@@ -97,16 +98,9 @@ public class CanalClient implements CommandLineRunner {
 
                 lastActiveTime = System.currentTimeMillis(); // 更新最后活跃时间
 
-                try {
-                    handleMessage(message.getEntries());
-                    canalConnector.ack(batchId);
-                    retryTimes = 0;
-                    retryDelay = INITIAL_RETRY_DELAY;
-                } catch (Exception e) {
-                    log.error("处理消息内容出错，尝试回滚", e);
-                    safeRollback(batchId);
-                    throw e;
-                }
+                processBatch(message);
+                retryTimes = 0;
+                retryDelay = INITIAL_RETRY_DELAY;
 
             } catch (Exception e) {
                 log.error("处理canal消息出错", e);
@@ -134,6 +128,18 @@ public class CanalClient implements CommandLineRunner {
         }
     }
 
+
+    void processBatch(Message message) {
+        long batchId = message.getId();
+        try {
+            handleMessage(message.getEntries());
+            canalConnector.ack(batchId);
+        } catch (Exception e) {
+            log.error("处理 Canal 批次 {} 失败，尝试回滚", batchId, e);
+            safeRollback(batchId);
+            throw e;
+        }
+    }
 
     /**
      * 发送心跳保持连接
@@ -185,6 +191,8 @@ public class CanalClient implements CommandLineRunner {
 
     private void handleMessage(List<CanalEntry.Entry> entries) {
         Map<String,List<CanalEntry.Column>> latestStats=new LinkedHashMap<>();
+        var work = vectorWork.getIfAvailable();
+        List<Long> changedVideos = new ArrayList<>();
         for (CanalEntry.Entry entry : entries) {
             if (entry.getEntryType() == CanalEntry.EntryType.TRANSACTIONBEGIN || entry.getEntryType() == CanalEntry.EntryType.TRANSACTIONEND) {
                 continue;
@@ -221,13 +229,11 @@ public class CanalClient implements CommandLineRunner {
                     latestStats.put(schemaName+":"+video,rowData.getAfterColumnsList());
                     continue;
                 }
-                // Persist before ACK; failure rolls the Canal batch back for redelivery.
-                if(Set.of("bullet","comment","video").contains(tableName)){
-                    var work=vectorWork.getIfAvailable();
-                    if(work!=null){
-                        var columns=rowChange.getEventType()==CanalEntry.EventType.DELETE?rowData.getBeforeColumnsList():rowData.getAfterColumnsList();
-                        columns.stream().filter(c->c.getName().equals("video_id")).findFirst().ifPresent(c->work.changed(Long.parseLong(c.getValue())));
-                    }
+                if (work != null && Set.of("bullet", "comment", "video").contains(tableName)) {
+                    var columns = eventType == CanalEntry.EventType.DELETE
+                            ? rowData.getBeforeColumnsList() : rowData.getAfterColumnsList();
+                    columns.stream().filter(c -> c.getName().equals("video_id")).findFirst()
+                            .ifPresent(c -> changedVideos.add(Long.parseLong(c.getValue())));
                 }
                 switch (rowChange.getEventType()) {
                     case INSERT -> handleInsert(rowData.getAfterColumnsList(), tableName);
@@ -238,6 +244,8 @@ public class CanalClient implements CommandLineRunner {
             }
         }
         flushStats(latestStats);
+        // Persist before ACK, after index and cache writes have succeeded.
+        if (work != null) changedVideos.forEach(work::changed);
     }
 
     private void flushStats(Map<String,List<CanalEntry.Column>> latestStats) {
@@ -277,15 +285,12 @@ public class CanalClient implements CommandLineRunner {
 
 
     private void insertVideoToEs(Map<String, String> map) {
-        try {
-            VideoEs videoEs = populateVideoEs(map);
-            videoEs.setBulletCount(0);
-            videoEs.setViewCount(0);
-            VideoEs save = videoEsDao.save(videoEs);
-            log.info("ES 插入视频成功: {}", save);
-        } catch (Exception e) {
-            log.error("ES 插入失败: ", e);
-        }
+        VideoEs videoEs = populateVideoEs(map);
+        if (videoEs == null) return;
+        videoEs.setBulletCount(0);
+        videoEs.setViewCount(0);
+        VideoEs save = videoEsDao.save(videoEs);
+        log.info("ES 插入视频成功: {}", save);
     }
 
     private void handleUpdate(List<CanalEntry.Column> columns, String tableName) {
@@ -306,27 +311,29 @@ public class CanalClient implements CommandLineRunner {
 
 
     private void updateVideo(Map<String, String> map) {
-        try {
-            VideoEs videoEs = populateVideoEs(map);
-            VideoEs save = videoEsDao.save(videoEs);
-            log.info("ES 更新视频成功: {}", save);
-        } catch (Exception e) {
-            log.error("ES 更新视频失败: ", e);
-        }
+        VideoEs videoEs = populateVideoEs(map);
+        if (videoEs == null) return;
+        VideoEs save = videoEsDao.save(videoEs);
+        log.info("ES 更新视频成功: {}", save);
     }
 
 
     private VideoEs populateVideoEs(Map<String, String> map) {
-        VideoEs videoEs = new VideoEs();
-        videoEs.setId(Long.valueOf(map.get("video_id")));
-        videoEs.setCoverUrl(map.get("cover_url"));
-        videoEs.setCreateTime(DateUtil.parse(map.get("create_time")));
-        videoEs.setDuration(Double.valueOf(map.get("duration")));
-        videoEs.setFileUrl(map.get("file_url"));
-        videoEs.setNickName(map.get("nickname"));
-        videoEs.setTitle(map.get("title"));
-        videoEs.setUserId(Long.valueOf(map.get("user_id")));
-        return videoEs;
+        try {
+            VideoEs videoEs = new VideoEs();
+            videoEs.setId(Long.valueOf(map.get("video_id")));
+            videoEs.setCoverUrl(map.get("cover_url"));
+            videoEs.setCreateTime(DateUtil.parse(map.get("create_time")));
+            videoEs.setDuration(Double.valueOf(map.getOrDefault("duration", "")));
+            videoEs.setFileUrl(map.get("file_url"));
+            videoEs.setNickName(map.get("nickname"));
+            videoEs.setTitle(map.get("title"));
+            videoEs.setUserId(Long.valueOf(map.get("user_id")));
+            return videoEs;
+        } catch (NumberFormatException | DateException e) {
+            log.warn("跳过无法解析的视频索引事件: videoId={}", map.get("video_id"), e);
+            return null;
+        }
     }
 
 
@@ -458,12 +465,15 @@ public class CanalClient implements CommandLineRunner {
     }
 
     private void deleteVideoToEs(Map<String, String> map) {
+        long videoId;
         try {
-            videoEsDao.deleteById(Long.valueOf(map.get("video_id")));
-            log.info("ES 删除视频成功: {}", map.get("video_id"));
-        } catch (Exception e) {
-            log.error("ES 删除视频成功: ", e);
+            videoId = Long.parseLong(map.get("video_id"));
+        } catch (NumberFormatException e) {
+            log.warn("跳过无法解析的视频删除事件: videoId={}", map.get("video_id"), e);
+            return;
         }
+        videoEsDao.deleteById(videoId);
+        log.info("ES 删除视频成功: {}", videoId);
     }
 
 
