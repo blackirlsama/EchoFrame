@@ -1,9 +1,10 @@
 {
   "name": "danmaku-analysis",
-  "version": "5.0.2",
+  "version": "5.0.3",
   "description": "查询区间弹幕概览，或分析弹幕表达与视频播放语境。",
   "tools": [
     "read_result",
+    "search_feedback",
     "query_danmaku",
     "analyze_video_content",
     "analyze_feedback",

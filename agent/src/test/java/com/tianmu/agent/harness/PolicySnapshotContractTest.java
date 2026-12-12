@@ -40,6 +40,45 @@ class PolicySnapshotContractTest {
         assertEquals(fixed.context(),run.callControl().withTextOutput(t->{}).withBudget(run.modelBudget()).frozenContext());
         assertEquals(8192,RunPolicies.context(fixed.context()).recentMaxBytes());
     }
+    @Test void reportRoutingUsesTheAcceptedSettingAndOldSnapshotsOmitIt() throws Exception {
+        var legacy = fresh(RunBackend.MEMORY);
+        var rules = new PreparationPolicy(Duration.ofMillis(300),Duration.ofSeconds(8),Duration.ofSeconds(8),
+                Duration.ofSeconds(8),false,true,true);
+        var old = factory(true).capture(legacy.createdAt,null);
+        var oldJson = json.writeValueAsString(old);
+        assertFalse(oldJson.contains("reportRuleRouting"));
+        var restored = json.readValue(oldJson, ExecutionPolicySnapshot.class);
+        restored.verify();
+        legacy.initializePolicy(restored);
+        assertFalse(RunPolicies.preparation(legacy,rules).reportRuleRouting());
+
+        var run = fresh(RunBackend.MEMORY);
+        var factory = new ExecutionPolicyFactory(new PolicySnapshotProperties(true),LoopPolicy.defaults(),
+                ContextPolicy.defaults(),rules,com.tianmu.agent.feedback.FeedbackPolicy.defaults());
+        var accepted = json.readValue(json.writeValueAsBytes(factory.capture(run.createdAt,null)), ExecutionPolicySnapshot.class);
+        accepted.verify();
+        run.initializePolicy(accepted);
+        assertTrue(RunPolicies.preparation(run,new PreparationPolicy(Duration.ofMillis(300),Duration.ofSeconds(8))).reportRuleRouting());
+    }
+    @Test void initialVideoSamplingIsFrozenAndSigned() throws Exception {
+        var fixed = factory(true).capture(Instant.now(), null);
+        var sampling = fixed.context().videoSampling();
+        assertEquals(6, sampling.maximumFor(90_000));
+        assertEquals(8, sampling.maximumFor(90_001));
+        assertEquals(8, sampling.maximumFor(240_000));
+        assertEquals(12, sampling.maximumFor(240_001));
+        assertThrows(IllegalArgumentException.class, () -> new com.tianmu.agent.video.VideoSamplingPolicy(9, 8));
+        assertThrows(IllegalArgumentException.class, () -> new com.tianmu.agent.video.VideoSamplingPolicy(8, 13));
+        var resumed = json.readValue(json.writeValueAsBytes(fixed), ExecutionPolicySnapshot.class);
+        resumed.verify();
+        assertEquals(sampling, resumed.context().videoSampling());
+        var changed = (com.fasterxml.jackson.databind.node.ObjectNode) json.valueToTree(fixed).path("context").path("videoSampling");
+        changed.put("shortFrames", 5);
+        var tree = (com.fasterxml.jackson.databind.node.ObjectNode) json.valueToTree(fixed);
+        ((com.fasterxml.jackson.databind.node.ObjectNode) tree.path("context")).set("videoSampling", changed);
+        var corrupted = json.treeToValue(tree, ExecutionPolicySnapshot.class);
+        assertEquals("POLICY_SNAPSHOT_INVALID", assertThrows(AgentException.class, corrupted::verify).code());
+    }
     @Test void waitingResumePreservesUnknownUsageAndTheSamePolicyHash() throws Exception {
         var run=fresh(RunBackend.MEMORY);run.initializePolicy(factory(true).capture(run.createdAt,null));run.start();
         ModelBudget.execute(run.callControl(),"fixture",false,()->json.createObjectNode());

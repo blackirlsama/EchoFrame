@@ -32,6 +32,22 @@ class PreparationContextResolverTest {
         var result=resolver.resolve(request,()->new CallControl(Instant.now().plusSeconds(8),new CancellationToken()),stages);
         assertEquals("可信标题",result.memory().environment().videoTitle());assertNull(result.memory().environment().playbackMs());assertNull(result.lookup());
     }
+    @Test void emptyPartialSearchAndEmptyListingKeepTheirLookupFlow() {
+        var analysis = "分析《诶大狗》的评论并生成报告";
+        var listing = "列出我的《诶大狗》视频";
+        var control = new CallControl(Instant.now().plusSeconds(10), new CancellationToken());
+        var incomplete = new PreparationContextResolver(null, (request, scope, call) ->
+                new VideoSearchPort.Page(List.of(), 0, true));
+        var complete = new PreparationContextResolver(null, (request, scope, call) ->
+                new VideoSearchPort.Page(List.of(), 0, false));
+        for (var example : Map.of(analysis, incomplete, listing, complete).entrySet()) {
+            var input = new PreparationContextResolver.Request(UUID.randomUUID(), example.getKey(), example.getKey(),
+                    LocalDate.now(), owner, MemoryTypes.View.empty(), null);
+            var result = example.getValue().resolve(input, () -> control, stages);
+            assertEquals("resource.lookup", result.lookup().type());
+            assertNull(result.clarification());
+        }
+    }
     @Test void sourceVersionSurvivesTrustedMetadataResolution() {
         var resolver=new PreparationContextResolver((id,scope)->new VideoPagePort.Page("1001","可信标题",10000),null);
         var page=new RequestContext("1001","客户端标题",5000L,"a".repeat(64));

@@ -7,6 +7,25 @@ import java.util.*;
 public final class VideoContent {
     private VideoContent() {}
     public record Source(long videoId, String sourceVersion, long durationMs) {}
+    public record Sampling(String revision, int shortFrames, int mediumFrames) {
+        public static final int MAX_FRAMES = 12;
+        public static final String DURATION_BANDS = "duration-bands-v1";
+
+        public Sampling {
+            if (!DURATION_BANDS.equals(revision) || shortFrames < 1 || shortFrames > mediumFrames
+                    || mediumFrames > MAX_FRAMES) throw new IllegalArgumentException("Invalid initial video sampling policy");
+        }
+
+        public int maximumFor(long durationMs) {
+            if (durationMs <= 90_000) return shortFrames;
+            if (durationMs <= 240_000) return mediumFrames;
+            return MAX_FRAMES;
+        }
+
+        public String cacheIdentity() {
+            return revision + ":" + shortFrames + ":" + mediumFrames;
+        }
+    }
     public record Frame(long atMs, String jpegBase64) {}
     public record Media(Source source, long startMs, long endMs, List<Frame> frames, String audioBase64) {}
     public record Moment(long atMs, String observation) {}
@@ -19,12 +38,25 @@ public final class VideoContent {
     public record Facts(String kind, long videoId, String sourceVersion, long startMs, long endMs,
                         String summary, List<Moment> moments, String transcript, String coverage,
                         List<Long> sampledAtMs, String model, Instant analyzedAt,
-                        String transcriptPrecision, List<TranscriptSegment> transcriptSegments) {
+                        String transcriptPrecision, List<TranscriptSegment> transcriptSegments,
+                        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                        Sampling sampling) {
+        public Facts(String kind, long videoId, String sourceVersion, long startMs, long endMs,
+                     String summary, List<Moment> moments, String transcript, String coverage,
+                     List<Long> sampledAtMs, String model, Instant analyzedAt,
+                     String transcriptPrecision, List<TranscriptSegment> transcriptSegments) {
+            this(kind, videoId, sourceVersion, startMs, endMs, summary, moments, transcript, coverage,
+                    sampledAtMs, model, analyzedAt, transcriptPrecision, transcriptSegments, null);
+        }
         public Facts(String kind, long videoId, String sourceVersion, long startMs, long endMs,
                      String summary, List<Moment> moments, String transcript, String coverage,
                      List<Long> sampledAtMs, String model, Instant analyzedAt) {
             this(kind, videoId, sourceVersion, startMs, endMs, summary, moments, transcript, coverage,
                     sampledAtMs, model, analyzedAt, null, null);
+        }
+        public Facts withSampling(Sampling policy) {
+            return new Facts(kind, videoId, sourceVersion, startMs, endMs, summary, moments, transcript,
+                    coverage, sampledAtMs, model, analyzedAt, transcriptPrecision, transcriptSegments, policy);
         }
         public Facts {
             if (!"video-content-v1".equals(kind) || videoId <= 0 || sourceVersion == null || sourceVersion.length() > 128
@@ -32,7 +64,7 @@ public final class VideoContent {
                     || transcript == null || transcript.length() > 12000 || model == null || model.length() > 160)
                 throw new IllegalArgumentException("Invalid video evidence");
             moments = List.copyOf(moments); sampledAtMs = List.copyOf(sampledAtMs);
-            if (moments.size() > 12 || sampledAtMs.isEmpty() || sampledAtMs.size() > 12 || analyzedAt == null
+            if (moments.size() > Sampling.MAX_FRAMES || sampledAtMs.isEmpty() || sampledAtMs.size() > Sampling.MAX_FRAMES || analyzedAt == null
                     || !Set.of("SAMPLED_FRAMES", "SAMPLED_FRAMES_AND_AUDIO_TRANSCRIPT").contains(coverage))
                 throw new IllegalArgumentException("Invalid video coverage");
             for (long at : sampledAtMs) if (at < startMs || at >= endMs) throw new IllegalArgumentException("Frame outside range");

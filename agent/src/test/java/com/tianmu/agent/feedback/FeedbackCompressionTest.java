@@ -14,6 +14,85 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class FeedbackCompressionTest {
+    @Test void oversizeVectorInputSpillsSeatsAndPrioritizesActiveThreadsWithoutLosingRawCounts(){
+        var embedded=new ArrayList<String>();
+        var embedding=mock(FeedbackEmbedding.class);
+        when(embedding.dimension()).thenReturn(2560);
+        when(embedding.version()).thenReturn("offline-screening");
+        var vector=new ArrayList<Float>(Collections.nCopies(2560,0f));
+        vector.set(0,1f);
+        when(embedding.embed(anyList(),any())).thenAnswer(inv->{
+            List<String> texts=inv.getArgument(0);
+            embedded.addAll(texts);
+            return Collections.nCopies(texts.size(),vector);
+        });
+        int bytes=1_048_576;
+        var policy=new FeedbackCompressionProperties(true,3,15000,.90,32,.75,2,3,60,.96,300,600,32768,bytes,512);
+        var compression=new FeedbackCompression(embedding,null,policy,json);
+        var c=control();
+        var now=Instant.now();
+        var comments=new ArrayList<Unit>();
+        for(var id=1;id<=50;id++)comments.add(new Unit("C:"+id,Source.COMMENT,""+id,"对焦实测建议"+id,"",false,null,"u"+id,now,(long)id));
+        comments.add(new Unit("C:80",Source.COMMENT,"80","这个主评没有获得点赞","",false,null,"u80",now,0L));
+        comments.add(new Unit("C:81",Source.COMMENT,"81","子回复获得一千赞","[{\"id\":\"80\"}]",false,null,"u81",now,1000L));
+        for(var id=100;id<125;id++)comments.add(new Unit("C:"+id,Source.COMMENT,""+id,
+                "我试过不同对焦模式以后发现使用旧镜头追踪速度不够快这需要特别说明"+id,"",false,null,"u"+id,now,0L));
+        var danmaku=new ArrayList<Unit>();
+        for(var id=1;id<=35;id++)danmaku.add(unit(id,Source.DANMAKU,"镜头测试段"+id,id*15000L));
+        for(var id=36;id<=40;id++)danmaku.add(unit(id,Source.DANMAKU,"弹幕反复提到屏幕反光",15000L));
+        var scope=new Request(request.query(),EnumSet.allOf(Source.class),Grounding.FEEDBACK_ONLY,null,null,FeedbackCompression.RERANK_VERSION);
+        var manifest=new Blob("fb_"+"0".repeat(32)+".json",1,"0".repeat(64));
+        var counts=new Counts(comments.size(),danmaku.size(),0,0,comments.size()+danmaku.size());
+        var danmakuPart=compression.prepare(Source.DANMAKU,danmaku,c);
+        var plan=compression.planRerank(owner,scope,manifest,counts,
+                List.of(compression.prepare(Source.COMMENT,comments,c),danmakuPart),c,()->{});
+        int capacity=bytes/(3*Float.BYTES*2560);
+        assertEquals(capacity,embedded.size());
+        assertEquals("这个主评没有获得点赞",embedded.get(0));
+        assertFalse(embedded.contains("子回复获得一千赞"));
+        assertTrue(embedded.contains("弹幕反复提到屏幕反光"));
+        assertTrue(embedded.stream().anyMatch(text->text.startsWith("我试过不同对焦模式")));
+        assertEquals(5,plan.material().unclassifiedExamples().size());
+        assertEquals(counts,plan.material().rawCounts());
+        assertEquals(counts.total(),plan.material().clusters().stream().mapToInt(bucket->bucket.members().size()).sum()+plan.material().unclassified().size());
+        assertEquals(40,plan.material().stats().playback().values().stream().mapToLong(Long::longValue).sum());
+
+        embedded.clear();
+        var single=new Request(request.query(),Set.of(Source.DANMAKU),Grounding.FEEDBACK_ONLY,null,null,FeedbackCompression.RERANK_VERSION);
+        compression.planRerank(owner,single,manifest,new Counts(0,40,0,0,40),List.of(danmakuPart),c,()->{});
+        assertEquals(capacity,embedded.size(),"empty comment lanes must pass on all seats");
+
+        embedded.clear();
+        var longRoots=new ArrayList<Unit>();
+        for(int id=1;id<=capacity+2;id++)longRoots.add(new Unit("C:"+id,Source.COMMENT,""+id,
+                "这里是长评"+id+"真实体验和测试建议".repeat(4+id),"",false,null,"u"+id,now,0L));
+        var commentOnly=new Request(request.query(),Set.of(Source.COMMENT),Grounding.FEEDBACK_ONLY,null,null,FeedbackCompression.RERANK_VERSION);
+        var longPlan=compression.planRerank(owner,commentOnly,manifest,new Counts(longRoots.size(),0,0,0,longRoots.size()),
+                List.of(compression.prepare(Source.COMMENT,longRoots,c)),c,()->{});
+        assertEquals(capacity,embedded.size(),"independent examples must not reserve vector entries");
+        int lengthLane=capacity*40/100+capacity*30/100+capacity*20/100;
+        var longestFirst=longRoots.stream().map(Unit::text)
+                .sorted(Comparator.comparingInt(String::length).reversed()).limit(lengthLane).toList();
+        assertEquals(longestFirst,embedded.subList(0,lengthLane),"the zero-like lane compares effective length");
+        assertEquals(2,longPlan.material().unclassifiedExamples().size());
+
+        embedded.clear();
+        var activeRoots=new ArrayList<Unit>();
+        var activity=new HashMap<String,FeedbackDiscussionMaterials.Activity>();
+        for(int id=1;id<=70;id++){
+            var uid="C:"+id;
+            activeRoots.add(new Unit(uid,Source.COMMENT,""+id,"我在这次实测里用过两种设置想说明这里的操作差别和测试参数"+id,
+                    "",false,null,"u"+id,now.plusSeconds(id*60),40L-id/2));
+            activity.put(uid,new FeedbackDiscussionMaterials.Activity(id*8L,2));
+        }
+        var activePlan=compression.planRerank(owner,commentOnly,manifest,new Counts(70,0,0,0,70),
+                List.of(compression.prepare(Source.COMMENT,activeRoots,c)),c,()->{},activity);
+        var unclassified=Set.copyOf(activePlan.material().unclassified());
+        var hottest=activeRoots.stream().filter(row->unclassified.contains(row.id()))
+                .sorted(Comparator.<Unit>comparingLong(row->row.likeCount()+activity.get(row.id()).highestLike()+2).reversed())
+                .limit(5).map(Unit::id).toList();
+        assertEquals(hottest,activePlan.material().unclassifiedExamples().stream().map(FeedbackCompression.Representative::id).toList());
+    }
     @Test void rerankUsesOnlyRootTextAndLeavesRepliesForAttachment(){
         var embedding=mock(FeedbackEmbedding.class);
         var vectors=mock(FeedbackVectorIndex.class);
@@ -75,7 +154,9 @@ class FeedbackCompressionTest {
         assertEquals(1,FeedbackRerankConfirmation.validate("test",input,List.of(proposal)).topics().size());
         var cheer=new FeedbackModels.Group("C:1",Source.COMMENT,"666666","",false,null,1,List.of("C:1"),"D1");
         var cheerInput=new FeedbackModels.Input(WorkKind.CLASSIFY,List.of(cheer),List.of(),null,null);
-        assertTrue(FeedbackRerankConfirmation.validate("test",cheerInput,List.of(proposal)).topics().isEmpty());
+        assertEquals("INVALID_ANALYSIS",assertThrows(com.tianmu.agent.core.AgentException.class,
+                ()->FeedbackRerankConfirmation.validate("test",cheerInput,List.of(proposal))).code());
+        assertTrue(FeedbackRerankConfirmation.validate("test",cheerInput,List.of()).topics().isEmpty());
     }
 
     @Test void repeatedTextAtDifferentTimesConsumesOnlyOneCandidateSlot(){
@@ -158,7 +239,7 @@ class FeedbackCompressionTest {
         var scope=new Request(request.query(),Set.of(Source.COMMENT),Grounding.FEEDBACK_ONLY,null,null,FeedbackCompression.FIVE_VERSION);
         var rows=new ArrayList<Unit>();
         for(int bucket=0;bucket<5;bucket++)for(int index=0;index<22;index++){
-            rows.add(unit(bucket*22+index+1,Source.COMMENT,"方向"+bucket+"的具体反馈编号"+index,0L));
+            rows.add(unit(bucket*22+index+1,Source.COMMENT,"方向"+bucket+"的具体反馈编号"+index,(long)index));
         }
         var c=control();
         var plan=compression.planRerank(owner,scope,new Blob("fb_"+"0".repeat(32)+".json",1,"0".repeat(64)),
@@ -171,6 +252,10 @@ class FeedbackCompressionTest {
         for(var bucket:plan.buckets()){
             assertEquals(20,bucket.candidates().size());
             assertTrue(bucket.candidates().stream().noneMatch(candidate->candidate.representative().id().equals(bucket.anchor().id())));
+            var liked=bucket.candidates().subList(0,2).stream().map(FeedbackCompression.Candidate::representative).toList();
+            assertEquals(liked.stream().map(FeedbackCompression.Representative::id).collect(java.util.stream.Collectors.toSet()),bucket.highLikeIds());
+            assertTrue(liked.get(0).likes()>=liked.get(1).likes());
+            assertTrue(liked.get(1).likes()>=19L);
             assertEquals(bucket.candidates().subList(0,5),bucket.evidence(null));
             assertEquals(List.of(bucket.candidates().get(19),bucket.candidates().get(18),bucket.candidates().get(17),bucket.candidates().get(16),bucket.candidates().get(15)),bucket.evidence(ranking));
             selected+=bucket.evidence(ranking).size();
@@ -301,7 +386,7 @@ class FeedbackCompressionTest {
     CallControl control(){return new CallControl(Instant.now().plusSeconds(10),new CancellationToken());}
     Unit unit(int id,Source source,String text,Long likes){return new Unit((source==Source.COMMENT?"C:":"D:")+id,source,""+id,text,"",false,source==Source.DANMAKU?1000L:null,"u"+id,Instant.parse("2026-11-01T01:00:00Z"),likes);}
     FeedbackCompression service(FeedbackVectorIndex vectors){
-        when(vectors.dimension()).thenReturn(3);when(vectors.fetch(any(),anyList(),any())).thenReturn(Map.of());
+        if(vectors!=null){when(vectors.dimension()).thenReturn(3);when(vectors.fetch(any(),anyList(),any())).thenReturn(Map.of());}
         FeedbackEmbedding embedding=new FeedbackEmbedding(){public String version(){return "fixture";}public int dimension(){return 3;}public List<List<Float>> embed(List<String> texts,CallControl c){return texts.stream().map(t->List.of(1f,0f,0f)).toList();}};
         return new FeedbackCompression(embedding,vectors,FeedbackCompressionProperties.defaults(),json);
     }
@@ -326,6 +411,24 @@ class FeedbackCompressionTest {
     @Test void noVectorServiceCannotMasqueradeAsCompression(){
         var s=new FeedbackCompression(null,null,FeedbackCompressionProperties.defaults(),json);
         assertEquals("VECTOR_REQUIRED",assertThrows(AgentException.class,()->s.compress(UUID.randomUUID(),owner,request,null,new Counts(0,0,0,0,0),List.of(),control(),()->{})).code());
+    }
+    @Test void usesFreshTransientVectorsForEachReportWithoutPrewarming() {
+        var compression = service(null);
+        var rows = List.of(unit(1, Source.COMMENT, "画面细节看得很清楚", 0L),
+                unit(2, Source.COMMENT, "背景音乐盖住了说话声", 0L));
+        var scope = new Request(request.query(), Set.of(Source.COMMENT), Grounding.FEEDBACK_ONLY,
+                null, null, FeedbackCompression.RERANK_VERSION);
+        var blob = new Blob("fb_" + "0".repeat(32) + ".json", 1, "0".repeat(64));
+        var counts = new Counts(2, 0, 0, 0, 2);
+        var batches = new java.util.concurrent.atomic.AtomicInteger();
+        var parts = List.of(compression.prepare(Source.COMMENT, rows, control()));
+        for (int report = 1; report <= 2; report++) {
+            var plan = compression.planRerank(owner, scope, blob, counts, parts, control(), batches::incrementAndGet);
+            assertFalse(plan.buckets().isEmpty());
+            assertEquals(report, batches.get());
+        }
+        assertThrows(AgentException.class, () -> compression.warm(owner, 1001L, rows,
+                control(), () -> fail("Temporary storage must not spend on prewarming")));
     }
     @Test void allMandatoryClustersFitBeforeAnyOptionalRepresentative(){
         var vectors=mock(FeedbackVectorIndex.class);when(vectors.dimension()).thenReturn(3);when(vectors.fetch(any(),anyList(),any())).thenReturn(Map.of());

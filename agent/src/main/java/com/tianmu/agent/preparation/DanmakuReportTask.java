@@ -10,20 +10,24 @@ import java.util.regex.Pattern;
 /** Deterministic first-version grammar; ambiguous ranges are clarified, never inferred by a model. */
 public final class DanmakuReportTask {
     private DanmakuReportTask() {}
-    public static boolean requested(String text) { return !CreatorInteractionTask.requested(text) && !AudienceReportTask.requested(text) && !com.tianmu.agent.core.ConversationTopics.general(text) && text.contains("弹幕") && (text.contains("报告") || text.contains("分析")); }
+    public static boolean requested(String text) { return !CreatorInteractionTask.requested(text) && !VideoContentTask.videoDespiteAbsentFeedback(text) && !AudienceReportTask.requested(text) && !com.tianmu.agent.core.ConversationTopics.general(text) && text.contains("弹幕") && (text.contains("报告") || text.contains("分析")); }
     public static Query parse(String text, LocalDate date) {
         return parse(text, date, date.atStartOfDay(ZONE));
     }
     private static final ZoneId ZONE = ZoneId.of("Asia/Shanghai");
     public static Query parse(String text, LocalDate date, ZonedDateTime requestedAt) {
-        text = TaskTimeText.normalize(text);
+        text = AnalysisSourceSelection.stripMixedSecondaryClauses(text);
+        text = TaskTimeText.normalize(text,date);
         var ids = DanmakuTarget.matcher(text).results().toList();
         if (ids.size() != 1) throw new IllegalArgumentException("请明确一个videoId，例如视频1001或直播间1001。");
-        if(Pattern.compile("今天|前天|明天|后天|上周|本周|这周|上月|本月").matcher(text).find())
+        if(Pattern.compile("今天|前天|明天|后天|上周|上月|本月").matcher(text).find())
             throw new IllegalArgumentException("请提供完整起止时间，未指定时间时默认全量弹幕和评论。");
         var times = Pattern.compile("\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}(?::\\d{2})?").matcher(text).results().map(m -> m.group().replace(' ', 'T')).toList();
         LocalDateTime start, end;
-        if (times.size() == 2) { start = LocalDateTime.parse(times.get(0)); end = LocalDateTime.parse(times.get(1)); }
+        if (times.size() == 2 && Pattern.compile("\\d{4}-\\d{2}-\\d{2}").matcher(text).results().count()==2) {
+            start = LocalDateTime.parse(times.get(0)); end = LocalDateTime.parse(times.get(1));
+            if(end.isBefore(start))throw new IllegalArgumentException(TaskTimeText.REVERSED_REPORT_TIME_GUIDANCE);
+        }
         else if (!times.isEmpty()) throw new IllegalArgumentException("请提供完整的开始和结束时间，例如2026-10-23 20:00到2026-10-23 22:00。");
         else {
             var dates = Pattern.compile("\\d{4}-\\d{2}-\\d{2}").matcher(text).results().map(m -> m.group()).toList();
@@ -47,7 +51,9 @@ public final class DanmakuReportTask {
                 var occurrences=Pattern.compile("\\d{4}-\\d{2}-\\d{2}").matcher(text).results().toList();
                 if(!text.substring(occurrences.get(0).end(),occurrences.get(1).start()).matches("\\s*(?:到|至|~|～|—|--)\\s*"))
                     throw new IllegalArgumentException("请用到或至明确起止日期，不能把多个独立日期当作连续区间。");
-                return new Query(Long.parseLong(ids.get(0).group(1)),LocalDate.parse(dates.get(0)).atStartOfDay(),LocalDate.parse(dates.get(1)).atStartOfDay());
+                LocalDate first=LocalDate.parse(dates.get(0)), last=LocalDate.parse(dates.get(1));
+                if(last.isBefore(first))throw new IllegalArgumentException(TaskTimeText.REVERSED_REPORT_TIME_GUIDANCE);
+                return checkedQuery(Long.parseLong(ids.get(0).group(1)),first.atStartOfDay(),last.plusDays(1).atStartOfDay());
             }
             else if (dates.isEmpty() && text.contains("昨天")) start = date.minusDays(1).atStartOfDay();
             else throw new IllegalArgumentException("请指定一天，或提供完整的开始和结束日期时间。");
@@ -56,7 +62,12 @@ public final class DanmakuReportTask {
                 throw new IllegalArgumentException("请用完整日期时间描述区间，例如2026-10-23 20:00到2026-10-23 22:00。");
             end = start.plusDays(1);
         }
-        return new Query(Long.parseLong(ids.get(0).group(1)), start, end);
+        return checkedQuery(Long.parseLong(ids.get(0).group(1)),start,end);
+    }
+    private static Query checkedQuery(long id,LocalDateTime start,LocalDateTime end){
+        if(Duration.between(start,end).compareTo(Duration.ofDays(30))>0)
+            throw new IllegalArgumentException(TaskTimeText.REPORT_TIME_GUIDANCE);
+        return new Query(id,start,end);
     }
     public static Specification specification(Query query) {
         Map<String, Object> conditions = Map.of("video_id", query.videoId(), "start", query.start().toString(), "end", query.end().toString());

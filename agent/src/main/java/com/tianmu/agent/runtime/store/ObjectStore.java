@@ -2,6 +2,7 @@ package com.tianmu.agent.runtime.store;
 
 /** Private immutable objects; implementations enforce bounded reads and verify content integrity. */
 public interface ObjectStore {
+    int MAX_OBJECT_BYTES = 1024 * 1024;
     /** Adapters should check that their configured destination is usable without exposing its location. */
     default void verifyReady() {}
     void put(String objectKey, byte[] body);

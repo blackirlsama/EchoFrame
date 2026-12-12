@@ -24,13 +24,16 @@ public interface ToolContext {
     List<ToolDefinition> definitionsForSkill(String name);
     Evidence evidence(String id);
     default Evidence registerLookup(com.tianmu.agent.core.LookupFacts facts){throw new com.tianmu.agent.core.AgentException("TOOL_CAPABILITY_DENIED","Resource discovery unavailable");}
-    default Map<String,Object> searchFeedback(Evidence evidence,String query,int offset,int limit){throw new com.tianmu.agent.core.AgentException("TOOL_CAPABILITY_DENIED","Feedback search unavailable");}
+    default ToolResult searchFeedback(Evidence evidence,String query,int offset,int limit){throw new com.tianmu.agent.core.AgentException("TOOL_CAPABILITY_DENIED","Feedback search unavailable");}
     default ToolResult readReport(UUID sourceRun,String artifact,String section,int offset,int limit){throw new com.tianmu.agent.core.AgentException("TOOL_CAPABILITY_DENIED","Historical reports unavailable");}
     default Map<String,Object> readReportOriginal(Evidence evidence,String topic,String original,int offset,int limit){throw new com.tianmu.agent.core.AgentException("TOOL_CAPABILITY_DENIED","Historical originals unavailable");}
     default ToolResult analyzeFeedback(String videoEvidenceId,String analysisId){throw new com.tianmu.agent.core.AgentException("FEEDBACK_SERVICE_UNAVAILABLE","Background analysis is unavailable");}
     default ToolResult prepareFeedback(com.tianmu.agent.core.FeedbackAnalysis.Source source,String videoEvidenceId){throw new com.tianmu.agent.core.AgentException("FEEDBACK_SERVICE_UNAVAILABLE","Source preparation unavailable");}
     default ToolResult createPreparedReport(String commentEvidenceId,String danmakuEvidenceId){throw new com.tianmu.agent.core.AgentException("FEEDBACK_SERVICE_UNAVAILABLE","Source report unavailable");}
     default ToolResult prepareFeedbackMaterials(){throw new com.tianmu.agent.core.AgentException("COMPRESSION_DISABLED","Representative materials unavailable");}
+    default boolean permitsFeedbackVisionFallback() { return false; }
+    /** True when this run already recorded a bounded vision-unavailable fallback for its report. */
+    default boolean feedbackVisionFallbackAvailable() { return false; }
     default ToolResult generateFeedbackReport(String materialsId,String videoEvidenceId){throw new com.tianmu.agent.core.AgentException("COMPRESSION_DISABLED","Representative report unavailable");}
     default Map<String,Object> readFeedback(Evidence evidence,String section,int offset,int limit){throw new com.tianmu.agent.core.AgentException("TOOL_CAPABILITY_DENIED","Feedback result unavailable");}
     default Map<String,Object> readFeedback(Evidence evidence,String section,String topic,int offset,int limit){return readFeedback(evidence,section,offset,limit);}
@@ -52,6 +55,7 @@ public interface ToolContext {
     default void checkVideoQuery(long videoId, Long startMs, Long endMs) { checkVideoQuery(videoId); }
     default Evidence registerVideoEvidence(com.tianmu.agent.core.VideoContent.Facts facts) { throw new com.tianmu.agent.core.AgentException("TOOL_CAPABILITY_DENIED", "Video evidence unavailable"); }
     default <T> T videoQuery(Function<CallControl, T> operation) { return query(operation); }
+    default Optional<ToolResult> screenReportBeforeVision(long videoId) { return Optional.empty(); }
     void checkQuery(MetricQuery query);
     <T> T query(Function<CallControl, T> operation);
 }

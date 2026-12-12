@@ -28,11 +28,38 @@ public final class BusinessCompletionEvaluator implements CompletionEvaluator {
         var pending=input.exchanges().stream().map(e->e.result().pending()).filter(Objects::nonNull).distinct().toList();
         if(pending.size()>1)return new Reject("INVALID_TOOL_RESULT");
         if(!pending.isEmpty())return input.answerProposal()!=null || input.clarificationProposal()!=null ? new Reject("INVALID_TOOL_RESULT") : new Await(pending.get(0));
+        var emptyMaterial = FeedbackMaterialEvidence.empty(input.task(), input.exchanges(), input.registeredArtifacts(), input.evidence());
+        if (emptyMaterial.isPresent() && !FeedbackMaterialEvidence.requiresVideo(input.task())) return verify(input, new Deliver(
+                new Answer(FeedbackMaterialEvidence.message(emptyMaterial.get()), List.of(emptyMaterial.get().id())), StopReason.TOOL_DELIVERY));
+        if(input.task()!=null && input.task().specification().reading()!=null
+                && input.task().specification().reading().includes(com.tianmu.agent.core.AnalysisContract.Source.VIDEO)){
+            var observations=input.exchanges().stream().map(ToolExchange::result).toList();
+            if(observations.stream().anyMatch(result->"analyze_video_content".equals(result.tool())
+                    && "VIDEO_UNAVAILABLE".equals(result.data().get("status"))))
+                return new Clarify(FeedbackRequestRecovery.missingVideo(input.task().specification(),observations));
+        }
+        if(input.clarificationProposal()!=null || input.answerProposal()!=null){
+            var semantic=ResourceSelection.semanticQuestion(input.task()==null?null:input.task().specification(),
+                    input.exchanges().stream().map(ToolExchange::result).toList(),
+                    input.clarificationProposal()!=null?input.clarificationProposal():input.answerProposal().text());
+            if(semantic.isPresent())return new Clarify(semantic.get());
+        }
         if(input.clarificationProposal()!=null)return new Clarify(input.clarificationProposal());
+        if (emptyMaterial.isPresent()) {
+            var material=emptyMaterial.get();
+            var proposed=input.answerProposal();
+            if (proposed==null) return new Continue("VIDEO_ANSWER_REQUIRED");
+            var ids=new ArrayList<>(proposed.evidenceIds());
+            if (!ids.contains(material.id())) ids.add(material.id());
+            return verify(input,new Deliver(new Answer(FeedbackMaterialEvidence.message(material)+"\n\n"+proposed.text(),ids),StopReason.TOOL_DELIVERY));
+        }
         var selection=ResourceSelection.question(input.task()==null?null:input.task().specification(),input.exchanges().stream().map(ToolExchange::result).toList());
         if(selection.isPresent() && input.answerProposal()!=null)return new Clarify(selection.get());
         String type=input.task()==null?"*":input.task().specification().type();
-        var decision=owners.getOrDefault(type,owners.get("*")).evaluate(input);
+        return verify(input, owners.getOrDefault(type,owners.get("*")).evaluate(input));
+    }
+
+    private Decision verify(Input input, Decision decision) {
         if(decision instanceof Deliver deliver)try{for(var requirement:requirements)requirement.verify(input,deliver);}
         catch(com.tianmu.agent.core.AgentException missing){return input.answerProposal()==null?new Continue(missing.code()):new Reject(missing.code());}
         return decision;
@@ -59,6 +86,15 @@ public final class BusinessCompletionEvaluator implements CompletionEvaluator {
             if(report){
                 var receipts=input.exchanges().stream().map(ToolExchange::result).filter(last->Set.of("create_feedback_report","generate_feedback_report").contains(last.tool())
                         && "READY".equals(last.data().get("status")) && last.evidenceId()!=null && input.registeredArtifacts().contains(last.evidenceId()) && last.data().containsKey("url")).toList();
+                var empty=input.exchanges().stream().map(ToolExchange::result)
+                        .filter(FeedbackChatSummary::isEmptyReceipt)
+                        .filter(last->!input.registeredArtifacts().contains(last.evidenceId()))
+                        .filter(last->input.evidence().containsKey(last.evidenceId()) && input.evidence().get(last.evidenceId()).feedback()!=null)
+                        .findFirst();
+                if(empty.isPresent()){
+                    var last=empty.get();
+                    return new Deliver(FeedbackChatSummary.answer(last.tool(),last.data(),last.evidenceId()),StopReason.TOOL_DELIVERY);
+                }
                 if(!receipts.isEmpty()){
                     var last=receipts.get(receipts.size()-1);
                     var answer=FeedbackChatSummary.answer(last.tool(),last.data(),last.evidenceId());

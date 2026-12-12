@@ -15,7 +15,15 @@ public final class AudienceReportSpecificationResolver implements TaskSpecificat
     }
     public Optional<Clarification> validate(Input input){
         if(!AudienceReportTask.requested(input.targetedQuery()))return Optional.empty();
-        try{DanmakuReportTask.parse(input.targetedQuery(),input.businessDate(),input.requestedAt().atZone(ZoneId.of("Asia/Shanghai"))).checkTime(Instant.now());return Optional.empty();}
-        catch(RuntimeException e){return Optional.of(new Clarification(true,"请明确一个本人视频及有效时间区间；未指定时默认全量弹幕和评论。"));}
+        try{DanmakuReportTask.parse(input.targetedQuery(),input.businessDate(),input.requestedAt().atZone(ZoneId.of("Asia/Shanghai"))).checkTime(input.requestedAt());return Optional.empty();}
+        catch (com.tianmu.agent.core.AgentException e) {
+            if(!"DATE_OUT_OF_RANGE".equals(e.code()))throw e;
+            return Optional.of(new Clarification(true,TaskTimeText.REPORT_TIME_GUIDANCE));
+        }
+        catch (RuntimeException e) {
+            if(TaskTimeText.isAlwaysForwardedGuidance(e.getMessage()) || TaskTimeText.UNPARSED_REPORT_TIME_GUIDANCE.equals(e.getMessage()))
+                return Optional.of(new Clarification(true,e.getMessage()));
+            return Optional.of(new Clarification(true,"请明确一个本人视频及有效时间区间；未指定时默认全量弹幕和评论。"));
+        }
     }
 }

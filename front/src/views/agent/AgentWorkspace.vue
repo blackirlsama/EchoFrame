@@ -122,10 +122,20 @@
                       : '正在准备回复…'
                   }}
                 </div>
-                <div v-if="isPaused(turn)" class="paused-actions"><button type="button" class="resume-analysis" @click="resumeAnalysis(turn)">验证登录并继续</button><button v-if="turn.runId === activeRunId" type="button" class="text-button" :disabled="cancelling" @click="cancel">{{ cancelling ? '正在结束…' : '结束任务' }}</button></div>
+                <div v-if="isPaused(turn)" class="paused-actions"><button type="button" class="resume-analysis" @click="resumeAnalysis(turns.find(t => t.runId === turn.runId) || turn)">验证登录并继续</button><button v-if="turn.runId === activeRunId" type="button" class="text-button" :disabled="cancelling" @click="cancel">{{ cancelling ? '正在结束…' : '结束任务' }}</button></div>
+                <div v-if="turn.selectedVideo" class="selected-video-summary" data-testid="selected-video-summary">
+                  <span class="selected-video-badge">已选定</span>
+                  <span class="selected-video-name">《{{ turn.selectedVideo.title }}》</span>
+                </div>
                 <p v-if="turn.snapshot?.status === 'NEEDS_INPUT'" class="answer-text clarification">
                   {{ turn.snapshot.clarification }}
                 </p>
+                <VideoPickerCard
+                  v-if="turn.runId === activeRunId && extractVideoPicker(turn.snapshot).active"
+                  :picker="extractVideoPicker(turn.snapshot)"
+                  :disabled="busy"
+                  @select="item => pickVideo(turn, item)"
+                />
                 <AnswerContent v-if="turn.snapshot?.answer" class="answer-text" :text="displayReportAnswer(turn.runId, answerPresentation(turn.snapshot.answer).text)" />
                 <details v-if="!turn.reportPath && answerPresentation(turn.snapshot?.answer).notes.length" class="answer-data-notes">
                   <summary>数据说明</summary>
@@ -135,7 +145,7 @@
                     <time v-if="formatDataUpdatedAt(note.updatedAt)">{{ note.label === '画面分析' ? '画面分析时间' : '数据时间' }}：{{ formatDataUpdatedAt(note.updatedAt) }}</time>
                   </div>
                 </details>
-                <p v-if="turn.snapshot?.status === 'FAILED'" class="failure-message">
+                <p v-if="turn.snapshot?.status === 'FAILED' && !turn.snapshot?.answer" class="failure-message">
                   {{ failureLabel(turn.snapshot.errorCode) }}
                 </p>
                 <p v-if="turn.snapshot?.status === 'CANCELLED'" class="muted">
@@ -188,8 +198,18 @@
                   <p v-if="turn.reportLoading" class="report-state" role="status">正在加载报告…</p>
                   <div v-else-if="turn.reportError" class="report-state" role="alert">
                     {{ turn.reportError }}
-                    <button class="text-button" @click="loadReport(turn)">重新加载</button>
+                    <button class="text-button" @click="loadReport(turns.find(t => t.runId === turn.runId) || turn)">重新加载</button>
                   </div>
+                  <iframe
+                    v-else-if="turn.reportHtml && turn.reportScriptHash"
+                    :srcdoc="reportDocument(turn)"
+                    sandbox="allow-scripts"
+                    allow="clipboard-write *"
+                    referrerpolicy="no-referrer"
+                    title="观众反馈报告预览"
+                    class="report-preview"
+                    data-interactive-report
+                  />
                   <iframe
                     v-else-if="turn.reportHtml"
                     :srcdoc="reportDocument(turn)"
@@ -255,7 +275,9 @@
 </template>
 <script setup>
 /* global defineProps, defineEmits */
-import { mergeMessages, historicalTurns } from '@/agent/session-history.mjs';
+import { mergeMessages, historicalTurns, foldConversationTurns } from '@/agent/session-history.mjs';
+import { extractVideoPicker } from '@/agent/video-picker.mjs';
+import VideoPickerCard from '@/components/agent/VideoPickerCard.vue';
 import { storeToRefs } from 'pinia';
 import { useAssistantStore } from '@/store/assistant';
 import { assistantSuggestionGroups } from '@/agent/suggestions.mjs';
@@ -263,7 +285,7 @@ import EchoMark from '@/components/agent/EchoMark.vue';
 import TraceIcon from '@/components/trace/TraceIcon.vue';
 import ModelPicker from '@/components/agent/ModelPicker.vue';
 import { useConversationViewport } from '@/composables/useConversationViewport';
-import { reportDocumentHtml } from '@/agent/report-document.mjs';
+import { isolatedReportReader, reportDocumentHtml, reportScriptHash, resizeIsolatedReport } from '@/agent/report-document.mjs';
 import VideoContentIndex from '@/components/agent/VideoContentIndex.vue';
 import VideoNotes from '@/components/agent/VideoNotes.vue';
 import { getAssistantModels } from '@/api/agent';
@@ -374,25 +396,46 @@ const submitting = ref(false),
   resultsElement = ref(null);
 const activeTurn = computed(() => turns.value[turns.value.length - 1]);
 
+const ownerId = computed(() => String(userStore.user.userId || ''));
+const selectionStorageKey = computed(() => (ownerId.value ? `assistant_selected_videos_${ownerId.value}` : ''));
+function readSelectedVideos() {
+  if (!selectionStorageKey.value) return {};
+  try {
+    const raw = sessionStorage.getItem(selectionStorageKey.value);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+const selectedVideoMap = ref(readSelectedVideos());
+function saveSelectedVideo(runId, selection) {
+  if (!runId || !selection?.videoId) return;
+  const next = { ...selectedVideoMap.value, [runId]: { videoId: String(selection.videoId), title: selection.title || `视频${selection.videoId}` } };
+  selectedVideoMap.value = next;
+  if (selectionStorageKey.value) {
+    try { sessionStorage.setItem(selectionStorageKey.value, JSON.stringify(next)); } catch { /* optional */ }
+  }
+}
+watch(selectionStorageKey, () => { selectedVideoMap.value = readSelectedVideos(); });
 const loadingHistory = ref(false);
 let historyController;
-const conversationTurns = computed(() => [
+const conversationTurns = computed(() => foldConversationTurns([
   ...historicalTurns(historyMessages.value, turns.value),
   ...commandReplies.value.filter(reply => !reply.afterRunId),
   ...turns.value.flatMap(turn => [turn, ...commandReplies.value.filter(reply => reply.afterRunId === turn.runId)]),
-]);
+], historyMessages.value, selectedVideoMap.value));
 const activeRunId = computed(() => activeTurn.value?.runId);
 const isPaused = turn => turn?.snapshot?.status === 'WAITING_OPERATION' && turn.events?.some(event => event.waitingAuth);
 const paused = computed(() => isPaused(activeTurn.value));
 const running = computed(() => !!activeTurn.value && !terminal(activeTurn.value.snapshot?.status));
 const busy = computed(() => props.contextPending || submitting.value || running.value || loadingRun.value);
 const needsInput = computed(() => activeTurn.value?.snapshot?.status === 'NEEDS_INPUT');
-const ownerId = computed(() => String(userStore.user.userId || ''));
 let submitController,
   reportControllers = new Set(),
   pendingRequest,
   restoreTicket;
-const { readHistory, saveHistory } = useAgentHistory({ ownerId, history, turns });
+const { readHistory, saveHistory } = useAgentHistory({ ownerId, history, turns, displayTurns: conversationTurns });
 const runMonitor = useAgentRunMonitor({ applySnapshot, notice });
 const clockTimer = setInterval(() => {
   clock.value = performance.now();
@@ -475,7 +518,9 @@ async function loadReport(turn) {
   turn.reportLoading = true;
   turn.reportError = '';
   try {
-    turn.reportHtml = await getAgentReport(turn.runId, turn.reportPath, controller.signal);
+    const {html, policy} = await getAgentReport(turn.runId, turn.reportPath, controller.signal);
+    turn.reportScriptHash = reportScriptHash(html, policy);
+    turn.reportHtml = html;
   } catch (error) {
     if (error.name !== 'AbortError') turn.reportError = error.message;
   } finally {
@@ -557,7 +602,9 @@ async function submit() {
     if (submitController.signal.aborted) return;
     pendingRequest = null;
     const turn = reactive({
+      localId: createKey(),
       runId: snapshot.runId,
+      mergedRunIds: [],
       videoId: body.context?.videoId || '',
       videoTitle: body.context?.videoTitle || '',
       playbackMs: body.context?.playbackMs,
@@ -566,6 +613,7 @@ async function submit() {
       events: [],
       reportPath: '',
       reportHtml: '',
+      reportScriptHash: '',
       reportLoading: false,
       reportError: '',
     });
@@ -574,6 +622,55 @@ async function submit() {
     applySnapshot(turn, snapshot);
     runMonitor.start(turn);
     await replaceRun(snapshot.runId);
+    await nextTick();
+    jumpToLatest();
+  } catch (error) {
+    if (error.name !== 'AbortError') notice.value = error.message;
+  } finally {
+    submitting.value = false;
+  }
+}
+
+async function pickVideo(turn, item) {
+  const target = turns.value.find(t => t.runId === turn?.runId) || turn;
+  if (busy.value || !target?.runId || !item?.videoId) return;
+  notice.value = '';
+  const body = {
+    message: `视频${item.videoId}`,
+    sessionId: target.snapshot?.sessionId || activeTurn.value?.snapshot?.sessionId,
+    replyToRunId: target.runId,
+  };
+  if (selectedModel.value) body.modelId = selectedModel.value;
+  submitting.value = true;
+  submitController = new AbortController();
+  try {
+    const snapshot = await createAgentRun(body, createKey(), submitController.signal);
+    if (submitController.signal.aborted) return;
+    pendingRequest = null;
+    const priorRunId = target.runId;
+    const merged = [...(target.mergedRunIds || []), priorRunId].filter(Boolean);
+    target.mergedRunIds = Array.from(new Set(merged));
+    target.foldedClarification = target.snapshot?.clarification || target.foldedClarification || '';
+    target.selectedVideo = {
+      videoId: String(item.videoId),
+      title: item.title || `视频${item.videoId}`,
+    };
+    saveSelectedVideo(snapshot.runId, target.selectedVideo);
+    target.runId = snapshot.runId;
+    target.videoId = String(item.videoId);
+    target.videoTitle = item.title || '';
+    target.events = [];
+    target.streamingText = '';
+    target.streamingNotes = [];
+    target.reportPath = '';
+    target.reportHtml = '';
+    target.reportScriptHash = '';
+    target.reportLoading = false;
+    target.reportError = '';
+    if (!props.managed) form.videoId = String(item.videoId);
+    applySnapshot(target, snapshot);
+    runMonitor.start(target);
+    await replaceRun(snapshot.runId, String(item.videoId));
     await nextTick();
     jumpToLatest();
   } catch (error) {
@@ -615,7 +712,10 @@ async function restoreRun(id) {
     if (controller.signal.aborted) return;
     const saved = history.value.find((item) => item.runId === id);
     const turn = reactive({
+      localId: createKey(),
       runId: id,
+      mergedRunIds: [],
+      selectedVideo: selectedVideoMap.value[id] || null,
       videoId: '',
       message:
         snapshot.task?.originalQuery?.replace(/\n\n\[页面上下文：[\s\S]*\]$/, '') ||
@@ -625,6 +725,7 @@ async function restoreRun(id) {
       events: [],
       reportPath: '',
       reportHtml: '',
+      reportScriptHash: '',
       reportLoading: false,
       reportError: '',
     });
@@ -692,8 +793,12 @@ async function cancel() {
   }
 }
 function reportDocument(turn) {
-  return reportDocumentHtml(turn.reportHtml,window.location.origin);
+  return reportDocumentHtml(turn.reportHtml, window.location.origin, turn.reportScriptHash);
 }
+function handleReportPreviewResize(event) {
+  resizeIsolatedReport(event, document.querySelectorAll('iframe[data-interactive-report]'));
+}
+window.addEventListener('message', handleReportPreviewResize);
 const reportPreviewObservers = new Map();
 function sizeReportPreview(event) {
   const frame = event.target;
@@ -715,7 +820,9 @@ function sizeReportPreview(event) {
   } catch { /* Keep the preview available if the browser blocks measurement. */ }
 }
 function openReport(turn) {
-  const url=URL.createObjectURL(new Blob([reportDocument(turn)],{type:'text/html;charset=utf-8'}));
+  const document = reportDocument(turn);
+  const reader = turn.reportScriptHash ? isolatedReportReader(document) : document;
+  const url=URL.createObjectURL(new Blob([reader],{type:'text/html;charset=utf-8'}));
   window.open(url,'_blank','noopener,noreferrer');
   setTimeout(()=>URL.revokeObjectURL(url),60000);
 }
@@ -768,6 +875,7 @@ watch(
 );
 watch(focus, () => nextTick(resizeComposer));
 onBeforeUnmount(() => {
+  window.removeEventListener('message', handleReportPreviewResize);
   reportPreviewObservers.forEach(observer => observer.disconnect());
   reportPreviewObservers.clear();
   composerObserver?.disconnect();
@@ -1347,6 +1455,29 @@ onBeforeUnmount(() => {
   padding: 12px;
   background: var(--workbench-raised);
   border-radius: 8px;
+}
+.selected-video-summary {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 100%;
+  margin: 10px 0 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--workbench-border);
+  border-radius: 6px;
+  background: var(--workbench-raised);
+  font-size: 12px;
+  color: var(--workbench-ink);
+  box-sizing: border-box;
+}
+.selected-video-badge {
+  color: var(--workbench-accent);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.selected-video-name {
+  overflow-wrap: anywhere;
 }
 .failure-message {
   color: var(--workbench-error);

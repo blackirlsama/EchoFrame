@@ -16,8 +16,14 @@ public final class VideoContentBridgeController {
     }
     @GetMapping("/video-content-media")
     public BusinessVideoContent.Media media(@RequestHeader(value="Authorization",required=false) String token, @RequestParam long videoId,
-            @RequestParam String version, @RequestParam long startMs, @RequestParam long endMs) {
-        return video.sample(auth.authenticate(token), videoId, version, startMs, endMs);
+            @RequestParam String version, @RequestParam long startMs, @RequestParam long endMs,
+            @RequestParam(defaultValue="12") int maxFrames) {
+        return video.sample(auth.authenticate(token), videoId, version, startMs, endMs, maxFrames);
+    }
+    @GetMapping("/video-content-frame")
+    public BusinessVideoContent.Frame frame(@RequestHeader(value="Authorization",required=false) String token,
+            @RequestParam long videoId, @RequestParam String version, @RequestParam long atMs) {
+        return video.exactFrame(auth.authenticate(token), videoId, version, atMs);
     }
     @ExceptionHandler(BridgeException.class)
     public org.springframework.http.ResponseEntity<java.util.Map<String,String>> failure(BridgeException e) {

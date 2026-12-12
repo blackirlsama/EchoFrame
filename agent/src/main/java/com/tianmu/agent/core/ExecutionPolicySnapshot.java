@@ -10,22 +10,45 @@ public record ExecutionPolicySnapshot(String schemaVersion,String semanticsVersi
     public record Foreground(int maxCalls,long tokenLimit,long tokenReservation,int configuredTurns,int effectiveTurns,
             int consecutiveFailures,boolean finalizeEnabled,String turnRuleVersion) {}
     public record Timeouts(long modelMillis,long toolMillis,long finalizeMillis,long videoToolMillis,long faqMillis,
-            long understandingMillis,long emotionMillis,long intentMillis,boolean deterministicRouting,boolean emotionEnabled) {}
+            long understandingMillis,long emotionMillis,long intentMillis,boolean deterministicRouting,boolean emotionEnabled,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            Boolean reportRuleRouting,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            String preparationMode,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            Boolean reportExecutionAcceleration) {
+        public Timeouts(long modelMillis,long toolMillis,long finalizeMillis,long videoToolMillis,long faqMillis,
+                long understandingMillis,long emotionMillis,long intentMillis,boolean deterministicRouting,
+                boolean emotionEnabled,Boolean reportRuleRouting) {
+            this(modelMillis,toolMillis,finalizeMillis,videoToolMillis,faqMillis,understandingMillis,
+                    emotionMillis,intentMillis,deterministicRouting,emotionEnabled,reportRuleRouting,null,null);
+        }
+        public boolean reportAccelerationEnabled() {
+            return Boolean.TRUE.equals(reportExecutionAcceleration == null ? reportRuleRouting : reportExecutionAcceleration);
+        }
+    }
     public record Context(int maxInputBytes,int maxHistoryBytes,int recentMessages,int recentBytes,
-            String envelopeVersion,String projectionVersion,String slotPolicyVersion) {
+            String envelopeVersion,String projectionVersion,String slotPolicyVersion,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            VideoContent.Sampling videoSampling) {
+        public Context(int maxInputBytes,int maxHistoryBytes,int recentMessages,int recentBytes,
+                String envelopeVersion,String projectionVersion,String slotPolicyVersion) {
+            this(maxInputBytes,maxHistoryBytes,recentMessages,recentBytes,envelopeVersion,projectionVersion,slotPolicyVersion,null);
+        }
         public static final String LEGACY_PROJECTION = "chat_native_v1";
         public static final String PREVIOUS_PROJECTION = "chat_native_v2";
         public static final String DATE_TAIL_PROJECTION = "chat_native_v3";
         public static final String STABLE_TOOL_ORDER_PROJECTION = "chat_native_v4";
-        public static final String CURRENT_PROJECTION = "chat_native_v7";
+        public static final String PREVIOUS_COMPACT_PROJECTION = "chat_native_v7";
+        public static final String CURRENT_PROJECTION = "chat_native_v8";
         public static boolean usesDateTail(String projection) {
             return DATE_TAIL_PROJECTION.equals(projection) || usesStableToolOrder(projection);
         }
         public static boolean usesStableToolOrder(String projection) {
-            return STABLE_TOOL_ORDER_PROJECTION.equals(projection) || CURRENT_PROJECTION.equals(projection);
+            return STABLE_TOOL_ORDER_PROJECTION.equals(projection) || usesCompactPreparation(projection);
         }
         public static boolean usesCompactPreparation(String projection) {
-            return CURRENT_PROJECTION.equals(projection);
+            return PREVIOUS_COMPACT_PROJECTION.equals(projection) || CURRENT_PROJECTION.equals(projection);
         }
     }
     public record Business(long reportWindowMillis,String conditionsVersion,String completionVersion,Map<String,String> resources) {

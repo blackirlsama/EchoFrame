@@ -29,6 +29,37 @@ public final class PreparationTypes {
         public Input(String query, LocalDate date, AccessScope scope, MemoryTypes.View memory) { this(query, date, scope, memory, date.atStartOfDay(java.time.ZoneId.of("Asia/Shanghai")).toInstant()); }
         public Input(String query, LocalDate date, AccessScope scope) { this(query, date, scope, MemoryTypes.View.empty()); }
     }
+    public enum DeliveryMode { REPORT, QUICK_CHAT }
+    public enum TimeMode { ALL_TIME, EXPLICIT }
+    public record PlanTimeRange(TimeMode mode, String start, String end) {
+        public PlanTimeRange {
+            Objects.requireNonNull(mode);
+            if (mode == TimeMode.ALL_TIME && (start != null || end != null)
+                    || mode == TimeMode.EXPLICIT && (start == null || end == null || start.length() != 19 || end.length() != 19))
+                throw new IllegalArgumentException("Invalid planner time range");
+        }
+    }
+    public record PlanPlaybackRange(long startMs, long endMs) {}
+    public record PreparationPlan(String primary, List<String> related, List<Long> matchedVideoIds,
+            Set<AnalysisContract.Source> sources, DeliveryMode deliveryMode, String reportFocus, PlanTimeRange timeRange,
+            PlanPlaybackRange playbackRange, boolean forceReanalysis, boolean forceVideoRefresh, boolean screenTextOnly, boolean continuePriorFocus,
+            boolean needsClarification, String clarificationQuestion, ClarificationIssue issue, List<String> missingFields) {
+        public PreparationPlan {
+            related = List.copyOf(related);
+            matchedVideoIds = List.copyOf(matchedVideoIds);
+            sources = Set.copyOf(sources);
+            reportFocus = Objects.requireNonNull(reportFocus).strip();
+            Objects.requireNonNull(deliveryMode);
+            Objects.requireNonNull(issue);
+            new IntentRecognition(Intent.UNKNOWN, Objects.requireNonNull(primary), related, List.of());
+            new Understanding(needsClarification, clarificationQuestion, Map.of(), null, issue, missingFields);
+            missingFields = List.copyOf(missingFields);
+            if (matchedVideoIds.size() > 20 || new HashSet<>(matchedVideoIds).size() != matchedVideoIds.size()
+                    || matchedVideoIds.stream().anyMatch(id -> id < 1) || reportFocus.length() > 120
+                    || reportFocus.codePoints().anyMatch(Character::isISOControl))
+                throw new IllegalArgumentException("Invalid preparation plan");
+        }
+    }
     public record Clarification(boolean required, String question) {
         public Clarification {
             if (required && (question == null || question.isBlank() || question.length() > 2000))

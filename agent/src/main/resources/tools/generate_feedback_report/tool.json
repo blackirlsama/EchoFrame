@@ -14,7 +14,7 @@
         "type": "string",
         "minLength": 1,
         "maxLength": 80,
-        "description": "Current-run video evidence returned by analyze_video_content; required only when VIDEO is selected."
+        "description": "Current-run video evidence returned by analyze_video_content; required when VIDEO is selected unless analyze_video_content returned VISION_UNAVAILABLE_FALLBACK in this run."
       }
     },
     "required": [

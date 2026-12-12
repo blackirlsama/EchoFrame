@@ -156,6 +156,27 @@ public final class MysqlRunRepository implements RunRepository, ReportStore, Con
         return new Created(materialize(row(UUID.fromString(stored.get("run_id").toString()), owner, false), true), false);
     }
     @Override public Created create(String message, AccessScope owner, UUID requestedSession, String key, UUID reply, RequestContext context) {return create(message,owner,requestedSession,key,reply,context,null);}
+    @Override public Optional<String> reportClarificationTitle(UUID id,UUID sessionId,AccessScope caller,String reply) {
+        return read(()->{
+            var origin=row(id,caller,false);
+            if(sessionId==null || !sessionId.toString().equals(origin.get("session_id")) || !"NEEDS_INPUT".equals(origin.get("status")))
+                return Optional.empty();
+            session(sessionId,caller,false);
+            var request=decode(origin.get("request_json"),com.fasterxml.jackson.databind.JsonNode.class);
+            if(request.hasNonNull("context"))return Optional.empty();
+            return ClarificationInputs.reportTitle(origin.get("execution_query").toString(),reply);
+        });
+    }
+    @Override public Optional<Long> reportClarificationVideo(UUID id,UUID sessionId,AccessScope caller,String reply){
+        return read(()->{
+            var origin=row(id,caller,false);
+            if(sessionId==null || !sessionId.toString().equals(origin.get("session_id")) || !"NEEDS_INPUT".equals(origin.get("status")))
+                return Optional.empty();
+            session(sessionId,caller,false);
+            return com.tianmu.agent.application.ResourceSelection.chosenCandidate(snapshot(origin),reply)
+                    .map(com.tianmu.agent.application.ResourceSelection.Choice::videoId);
+        });
+    }
     @Override public Created create(String message, AccessScope owner, UUID requestedSession, String key, UUID reply, RequestContext context, com.tianmu.agent.model.RuntimeModelCatalog.Choice model) {
         String fingerprint = hash((model==null?"":model.id()+"|")+encode(context == null
                 ? List.of(message, Objects.toString(requestedSession, ""), Objects.toString(reply, ""))
@@ -178,11 +199,20 @@ public final class MysqlRunRepository implements RunRepository, ReportStore, Con
                     var pending = db.queryForList("SELECT * FROM agent_clarification WHERE tenant_id=? AND run_id=? AND status='OPEN' AND expires_at>UTC_TIMESTAMP(6) FOR UPDATE", owner.tenantId(), reply.toString());
                     if (pending.isEmpty()) throw new AgentException("CLARIFICATION_CONFLICT", "Clarification is expired or already resumed");
                     var originRequest=decode(origin.get("request_json"),com.fasterxml.jackson.databind.JsonNode.class);
-                    RequestContext originPage=originRequest.hasNonNull("context") ? decode(originRequest.get("context"),RequestContext.class):null;
+                    var selection=com.tianmu.agent.application.ResourceSelection.chosenCandidate(snapshot(origin),message);
+                    RequestContext originPage=selection.isEmpty() && originRequest.hasNonNull("context")
+                            ? decode(originRequest.get("context"),RequestContext.class):null;
                     if(originPage!=null && context!=null && !originPage.videoId().equals(context.videoId()))
                         throw new AgentException("CLARIFICATION_CONFLICT","Current page changed while answering a pending clarification");
                     if(executionContext==null)executionContext=originPage;
-                    query = ClarificationInputs.combine(RequestMessages.forParsing(pending.get(0).get("original_query").toString(),originPage), message, LocalDate.parse(origin.get("business_date").toString()),instant(origin,"created_at"));
+                    String original=pending.get(0).get("original_query").toString();
+                    LocalDate businessDate=LocalDate.parse(origin.get("business_date").toString());
+                    if(selection.isPresent()){
+                        var chosen=selection.get();
+                        if(!owner.videoIds().contains(chosen.videoId()))throw new AgentException("FORBIDDEN","Video outside report scope");
+                        query=ClarificationInputs.combineSelection(original,message,businessDate,instant(origin,"created_at"),chosen);
+                        executionContext=null;
+                    } else query = ClarificationInputs.combine(RequestMessages.forParsing(original,originPage),message,businessDate,instant(origin,"created_at"));
                 }
                 Object current = sess.get("current_run_id");
                 if (current != null) {
@@ -300,7 +330,7 @@ public final class MysqlRunRepository implements RunRepository, ReportStore, Con
         db.update("UPDATE agent_run SET status=?,stop_reason=?,error_code=?,snapshot_json=?,history_visible=?,route=?,terminal_at=?,updated_at=?,last_event_seq=?,data_expires_at=?,continuation_json=NULL,version=version+1 WHERE tenant_id=? AND run_id=?",
                 target.status().name(), target.stopReason().name(), target.errorCode(), encode(target), visible ? 1 : 0, target.route() == null ? null : target.route().name(), stamp(now), stamp(now), seq + 2, stamp(expiry), m.owner().tenantId(), m.id().toString());
         if (visible) {
-            String content = target.answer() != null ? target.answer().text() : target.clarification();
+            String content = target.answer() != null ? target.answer().modelText() : target.clarification();
             db.update("INSERT INTO agent_message(tenant_id,owner_user_id,session_id,run_id,message_id,message_seq,role,kind,content,references_json,content_sha256,expires_at) VALUES(?,?,?,?,?,?,'ASSISTANT',?,?,?,?,?)",
                     m.owner().tenantId(), m.owner().userId(), m.session().toString(), m.id().toString(), UUID.randomUUID().toString(), m.turn() * 2,
                     target.answer() == null ? "CLARIFICATION" : "ANSWER", content, encode(target.answer() == null ? List.of() : target.answer().evidenceIds()), hash(content), stamp(expiry));
@@ -309,8 +339,10 @@ public final class MysqlRunRepository implements RunRepository, ReportStore, Con
         db.update("UPDATE agent_evidence SET expires_at=? WHERE tenant_id=? AND run_id=?", stamp(expiry), m.owner().tenantId(), m.id().toString());
         db.update("UPDATE agent_artifact SET expires_at=? WHERE tenant_id=? AND run_id=?", stamp(expiry), m.owner().tenantId(), m.id().toString());
         if (target.status() == Status.NEEDS_INPUT) {
-            Map<String, Object> confirmed = ClarificationInputs.confirmed(m.query(), m.created().atZone(ZoneId.of("Asia/Shanghai")).toLocalDate());
-            List<String> fields = com.tianmu.agent.preparation.DanmakuReportTask.requested(m.query()) ? List.of("video_id", "start", "end") : List.of("video_id", "date", "metric");
+            Map<String, Object> confirmed = ClarificationInputs.confirmed(m.query(), m.created().atZone(ZoneId.of("Asia/Shanghai")).toLocalDate(),m.created());
+            List<String> fields = (ClarificationInputs.isReport(m.query()) || ClarificationInputs.isFeedbackAnalysis(m.query()))
+                    ? List.of("video_id", "start", "end")
+                    : List.of("video_id", "date", "metric");
             List<String> missing = fields.stream().filter(field -> !confirmed.containsKey(field)).toList();
             db.update("INSERT INTO agent_clarification(tenant_id,owner_user_id,session_id,run_id,original_query,confirmed_fields_json,missing_fields_json,base_history_version,expires_at) VALUES(?,?,?,?,?,?,?,?,?)",
                     m.owner().tenantId(), m.owner().userId(), m.session().toString(), m.id().toString(), m.query(), encode(confirmed), encode(missing), m.historyVersion(), stamp(now.plus(Duration.ofHours(governance.clarificationHours()))));

@@ -46,14 +46,14 @@ public final class FeedbackOperationCoordinator implements com.tianmu.agent.runt
                                 try{harness.execute(run,()->harness.stage(run,"feedback.deliver",null,null,Map.of("analysis.job_id",job.id().toString()),()->{
                                     deliver(run,op,job);return true;
                                 }));}
-                                catch(AgentException failure){if(!Set.of("STORAGE_UNAVAILABLE","OBJECT_STORE_UNAVAILABLE","AUTH_CONTEXT_EXPIRED","UNAUTHORIZED").contains(failure.code()))run.fail(failure.code());}
-                                catch(RuntimeException failure){run.fail("REPORT_DELIVERY_FAILED");}
+                                catch(AgentException failure){if(!Set.of("STORAGE_UNAVAILABLE","OBJECT_STORE_UNAVAILABLE","AUTH_CONTEXT_EXPIRED","UNAUTHORIZED").contains(failure.code()))fail(run,job,failure.code());}
+                                catch(RuntimeException failure){fail(run,job,"REPORT_DELIVERY_FAILED");}
                                 finally{submitted.remove(job.id()+":DELIVER");}
                             });}catch(RejectedExecutionException full){submitted.remove(job.id()+":DELIVER");}
                         }
                         continue;
                     }
-                    if(job.phase()==Phase.FAILED){run.fail(job.errorCode()==null?"ANALYSIS_FAILED":job.errorCode());continue;}
+                    if(job.phase()==Phase.FAILED){fail(run,job,job.errorCode()==null?"ANALYSIS_FAILED":job.errorCode());continue;}
                     if(job.phase()==Phase.CANCELLED){run.cancel();continue;}
                     Long old=progress.put(run.id,job.version());if(old==null || old!=job.version())run.emit("PROGRESS",Map.of("stage",job.phase()==Phase.WAITING_AUTH?"analysis_waiting_auth":"feedback_analysis","phase",job.phase().name(),"completed_work",job.completedWork(),"model_calls",job.modelCalls(),"charged_tokens",job.chargedTokens()));
                     for(int slot=0;slot<service.dispatchSlots(job);slot++){
@@ -93,16 +93,53 @@ public final class FeedbackOperationCoordinator implements com.tianmu.agent.runt
         if(op.kind().equals("representative-report")){
             if(preparation==null)throw new AgentException("COMPRESSION_DISABLED","Representative report service missing");
             var reportJson=preparation.reportJson(job.id(),run.owner,run.callControl());
+            if(reportJson.eligibleCount()==0){
+                var material=preparation.materials(job.id(),run.owner,run.callControl());
+                runs.resumeOperation(run,op,FeedbackChatSummary.emptyReceipt("generate_feedback_report",evidence.id(),material.rawCounts()));
+                progress.remove(run.id);
+                return;
+            }
+            if(reportJson.eligibleCount()>=10 && reportJson.topics().isEmpty()){
+                logNoTopics(run,job,reportJson);
+                fail(run,job,"REPORT_NO_TOPICS");
+                return;
+            }
             traceReportEvidence(reportJson);
-            var report=new ReportArtifacts(reportStore).save(run,evidence.id(),reportJson.html());
-            result=new ToolResult("generate_feedback_report",Map.of("status","READY","evidence_id",evidence.id(),"artifact_id",report.artifactId(),"url",report.url(),"json_url",report.url()+"/json","summary",reportJson.summary(),"topics",reportJson.topics().stream().map(FeedbackReportJson.TopicView::title).toList(),"method",reportJson.method(),"chat_summary",FeedbackChatSummary.fromReport(reportJson),"demo",asset.model().equals("demo-scripted-feedback")),evidence.id());
+            var report=new ReportArtifacts(reportStore).saveRepresentative(run,evidence.id(),preparation.reportHtml(job.id(),run.owner,run.callControl(),reportJson),reportJson.eligibleCount());
+            result=new ToolResult("generate_feedback_report",Map.of("status","READY","evidence_id",evidence.id(),"artifact_id",report.artifactId(),"url",report.url(),"json_url",report.url()+"/json","summary",reportJson.summary(),"topics",reportJson.topics().stream().map(FeedbackReportJson.TopicView::title).toList(),"method",reportJson.creatorCounts(),"chat_summary",FeedbackChatSummary.fromReport(reportJson),"demo",asset.model().equals("demo-scripted-feedback")),evidence.id());
         }else if(op.kind().equals("feedback-report")){
-            var document=service.reportDocument(asset);
-            var report=new ReportArtifacts(reportStore).save(run,evidence.id(),FeedbackReportRenderer.render(document));
-            result=new ToolResult("create_feedback_report",document.receipt(report,evidence.id()),evidence.id());
+            var projection=service.pipelineReport(asset,run.owner,run.callControl());
+            if(projection.eligibleCount()==0){
+                result=FeedbackChatSummary.emptyReceipt("create_feedback_report",evidence.id(),asset.snapshot().counts());
+            }else{
+                if(projection.eligibleCount()>=10 && projection.topics().isEmpty()){
+                    logNoTopics(run,job,projection);
+                    fail(run,job,"REPORT_NO_TOPICS");
+                    return;
+                }
+                var report=new ReportArtifacts(reportStore).save(run,evidence.id(),projection.html());
+                result=FeedbackChatSummary.reportReceipt("create_feedback_report",evidence.id(),report,projection,
+                        "demo-scripted-feedback".equals(asset.model()));
+            }
         }else result=new ToolResult("analyze_feedback",Map.of("status","READY","evidence_id",evidence.id(),"summary",service.read(asset,"summary",0,1)),evidence.id());
         runs.resumeOperation(run,op,result);progress.remove(run.id);
     }
+    private void logNoTopics(RunState run,FeedbackJobStore.Job job,FeedbackReportJson report){
+        org.slf4j.LoggerFactory.getLogger(getClass()).warn(
+                "feedback_no_confirmed_topics run={} job={} eligible_comments={} eligible_danmaku={}",
+                run.id,job.id(),report.method().get("eligible_comments"),report.method().get("eligible_danmaku"));
+    }
+
+    private void fail(RunState run,FeedbackJobStore.Job job,String code){
+        progress.remove(run.id);
+        org.slf4j.LoggerFactory.getLogger(getClass()).warn("feedback_report_stopped run={} job={} reason={}",run.id,job.id(),code);
+        if(run.task().specification().reading().reportRequired()){
+            String message=Set.of("REPORT_NO_TOPICS","INVALID_ANALYSIS").contains(code)?FeedbackChatSummary.NO_TOPICS
+                    :"这次没能完成反馈分析。请稍后重试。";
+            run.failWithMessage(code,message);
+        }else run.fail(code);
+    }
+
     /** Only records the actual report selection; temporal proximity is not a semantic relevance verdict. */
     private static void traceReportEvidence(FeedbackReportJson report){
         var representatives=new ArrayList<String>();var frames=new ArrayList<String>();var frameModes=new ArrayList<String>();var video=report.videoDetails();

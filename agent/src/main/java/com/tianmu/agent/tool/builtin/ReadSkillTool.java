@@ -22,6 +22,16 @@ public class ReadSkillTool implements AgentTool {
         schema.put("properties", properties);
         return new ToolDefinition(name(), declared.description(), schema);
     }
+    /** An undeclared reference is a correctable argument error, not a dead turn. */
+    public ToolArguments.Validation preflight(ToolCall call, ToolContext context) {
+        String skill = ToolArguments.text(call, "name");
+        if (!call.arguments().containsKey("resource")) return new ToolArguments.Validation(List.of(), false);
+        String resource = ToolArguments.text(call, "resource");
+        boolean declared = context.skillResources(skill).stream()
+                .anyMatch(item -> resource.equals(item.get("name")));
+        return declared ? new ToolArguments.Validation(List.of(), false)
+                : new ToolArguments.Validation(List.of(new ToolArguments.Issue("resource", ToolArguments.Problem.SKILL_RESOURCE)), false);
+    }
     public ToolResult execute(ToolCall call, ToolContext context) {
         String skillName = ToolArguments.text(call, "name");
         if (call.arguments().containsKey("resource")) {

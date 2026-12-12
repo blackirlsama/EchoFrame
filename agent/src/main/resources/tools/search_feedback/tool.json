@@ -1,6 +1,6 @@
 {
   "name": "search_feedback",
-  "description": "Literal keyword search in completed feedback or an authorized historical report snapshot. Returns original previews and parent reply context; an empty parent context does not establish absence of child or author replies. matched_records is a matching subset, not a full-topic count. No LLM analysis or publication.",
+  "description": "Literal keyword search. An explicit quote request about an authorized historical report delivers results directly to the user. Ordinary completed-feedback searches return allowed previews. matched_records counts keyword hits, not an entire topic. This tool does not analyze or publish feedback.",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -11,7 +11,7 @@
         "description": "Current-run evidence_id from analyze_feedback or read_report, never an arbitrary analysis or artifact ID."
       },
       "query": {
-        "description": "Literal keyword matched case-insensitively in original text or reply context, not a semantic question.",
+        "description": "One literal keyword from the user's request, not a semantic question. Historical quote search matches the retained original text.",
         "type": "string",
         "minLength": 1,
         "maxLength": 120

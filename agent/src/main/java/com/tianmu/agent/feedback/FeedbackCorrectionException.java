@@ -6,7 +6,10 @@ import com.tianmu.agent.core.AgentException;
 final class FeedbackCorrectionException extends AgentException {
     private final FeedbackModels.Correction correction;
     FeedbackCorrectionException(FeedbackModels.Correction correction){
-        super("INVALID_ANALYSIS","Correct "+correction.issue()+" and resubmit the complete bounded result");
+        this(correction, "Correct " + correction.issue() + " and resubmit the complete bounded result");
+    }
+    FeedbackCorrectionException(FeedbackModels.Correction correction, String message){
+        super("INVALID_ANALYSIS", message);
         this.correction=correction;
     }
     FeedbackModels.Correction correction(){return correction;}

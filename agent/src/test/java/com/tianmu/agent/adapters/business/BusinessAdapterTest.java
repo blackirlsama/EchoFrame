@@ -93,6 +93,20 @@ class BusinessAdapterTest {
         assertEquals(Set.of(1001L),adapter.forHistoricalRun(current,old).videoIds());
         allowed=Set.of();assertEquals("FORBIDDEN",assertThrows(AgentException.class,()->adapter.forHistoricalRun(current,old)).code());
     }
+    @Test void aPendingReportTitleReusesOwnedSearchAndStillRequiresTheVideoGrant(){
+        var origin=UUID.randomUUID();
+        var session=UUID.randomUUID();
+        String title="小鸭日常", reply=title+" 过去两周";
+        when(repository.resourcesForRun(eq(origin),any())).thenReturn(Set.of());
+        when(repository.resourcesForSession(eq(session),any(),eq(Long.MAX_VALUE))).thenReturn(Set.of());
+        when(repository.reportClarificationTitle(eq(origin),eq(session),any(),eq(reply))).thenReturn(Optional.of(title));
+        assertTrue(adapter.forCreate("token",reply,null,null,null).videoIds().isEmpty());
+        assertFalse(paths.contains("/internal/agent/my-videos"));
+        assertEquals(Set.of(1001L),adapter.forCreate("token",reply,origin,null,session).videoIds());
+        allowed=Set.of();
+        assertEquals("FORBIDDEN",assertThrows(AgentException.class,
+                ()->adapter.forCreate("token",reply,origin,null,session)).code());
+    }
     @Test void feedbackStreamRequiresAReceiptAndPreservesQuotaErrorsWithoutReturningCredentials()throws Exception {
         var scope=adapter.forCreate("token","分析视频1001的评论报告",null);
         var end=LocalDateTime.now(com.tianmu.agent.core.DanmakuTypes.ZONE).minusHours(1).withNano(0);

@@ -40,11 +40,15 @@ class ParallelPreparationEntryTest {
         }
     }
     private PreparationPolicy policy() {
-        return new Binder(new MapConfigurationPropertySource(Map.of("agent.preparation.faq-timeout","300ms")))
+        return new Binder(new MapConfigurationPropertySource(Map.of("agent.preparation.faq-timeout","300ms",
+                "agent.preparation.mode","legacy-rules","agent.preparation.emotion-enabled","true")))
                 .bind("agent.preparation",Bindable.of(PreparationPolicy.class)).get();
     }
-    @Test void defaultEntryRunsAllThreeBranchesOnTheSameSnapshotBeforeAnyLoopTurn() {
-        var policy=policy(); assertFalse(policy.deterministicRouting()); assertTrue(policy.emotionEnabled());
+    @Test void modelFirstEntryRunsAllThreeBranchesOnTheSameSnapshotBeforeAnyLoopTurn() {
+        var bound=policy(); assertFalse(bound.deterministicRouting()); assertTrue(bound.emotionEnabled());
+        assertTrue(bound.reportRuleRouting());
+        var policy=new PreparationPolicy(bound.faqTimeout(),bound.understandingTimeout(),bound.emotionTimeout(),
+                bound.intentTimeout(),false,true,false);
         var barrier=new CyclicBarrier(3); var inputs=new ConcurrentLinkedQueue<Input>();
         try(var f=new HarnessLifecycleTest.Fixture();var preparation=new PreparationService((i,c)->Optional.empty(),new PreparationFlowTest.Model(){
             void meet(Input input){inputs.add(input);try{barrier.await(2,TimeUnit.SECONDS);}catch(Exception e){throw new IllegalStateException(e);}}
@@ -110,6 +114,79 @@ class ParallelPreparationEntryTest {
             },f.tools,f.harness),f.harness).execute(run);
             assertEquals(Route.HARNESS,run.snapshot().route());assertEquals(Status.NEEDS_INPUT,run.snapshot().status());
             assertTrue(run.preparedRequest().degradedStages().contains("emotion"));assertNull(run.snapshot().errorCode());
+        }
+    }
+    @Test void selectionRequiredVideoLookupEntersHarnessWithoutAskingForLinkOrPaidCalls() {
+        var f18Query = "我那期测苹果折叠屏的视频，最近一周评论区都在吐槽啥？不要看画面，帮我出个复盘报告。";
+        var model = org.mockito.Mockito.mock(PreparationModelPort.class);
+        var rulePolicy = policy();
+        assertTrue(rulePolicy.reportRuleRouting());
+        try (var f = new HarnessLifecycleTest.Fixture(); var preparation = new PreparationService((i, c) -> Optional.empty(),
+                model, rulePolicy, f.harness)) {
+            org.springframework.test.util.ReflectionTestUtils.setField(preparation, "contextResolver",
+                    new com.tianmu.agent.application.PreparationContextResolver(null, (q, owner, control) ->
+                            new com.tianmu.agent.query.VideoSearchPort.Page(List.of(), 0, false)));
+            var run = new RunState(new AccessScope("demo", "101", Set.of(732001L, 732003L, 732005L)), f18Query);
+            f.harness.start(run);
+            var prepared = preparation.prepare(run, f18Query);
+            assertEquals(Route.HARNESS, prepared.route());
+            assertNull(prepared.clarification());
+            assertEquals(0, run.snapshot().preparationCalls());
+            assertEquals("resource.lookup", prepared.request().specification().type());
+            assertEquals(Boolean.TRUE, prepared.request().specification().conditions().get("selection_required"));
+            assertEquals(Boolean.TRUE, prepared.request().specification().conditions().get("semantic_video_lookup"));
+            org.mockito.Mockito.verifyNoInteractions(model);
+            run.cancel();
+        }
+    }
+    @Test void selectionRequiredIsNotBlockedByUnderstandingMissingFieldsWhenRuleRoutingDisabled() {
+        var f18Query = "我那期测苹果折叠屏的视频，最近一周评论区都在吐槽啥？不要看画面，帮我出个复盘报告。";
+        var bound = policy();
+        var disabledRulePolicy = new PreparationPolicy(bound.faqTimeout(), bound.understandingTimeout(),
+                bound.emotionTimeout(), bound.intentTimeout(), false, false, false);
+        try (var f = new HarnessLifecycleTest.Fixture(); var preparation = new PreparationService((i, c) -> Optional.empty(),
+                new PreparationFlowTest.Model() {
+                    @Override public Understanding clarification(Input i, Specification taskCandidate, boolean requiresClarification, CallControl c) {
+                        return new Understanding(true, "请提供视频链接或视频 ID", Map.of(), null,
+                                ClarificationIssue.MISSING_FIELDS, List.of("video_id"));
+                    }
+                    @Override public IntentRecognition recognizeIntent(Input i, CallControl c) {
+                        return new IntentRecognition(Intent.DANMAKU_REPORT, "video-discovery", List.of(), i.intentCandidates());
+                    }
+                }, disabledRulePolicy, f.harness)) {
+            org.springframework.test.util.ReflectionTestUtils.setField(preparation, "contextResolver",
+                    new com.tianmu.agent.application.PreparationContextResolver(null, (q, owner, control) ->
+                            new com.tianmu.agent.query.VideoSearchPort.Page(List.of(), 0, false)));
+            var run = new RunState(new AccessScope("demo", "101", Set.of(732001L, 732003L, 732005L)), f18Query);
+            f.harness.start(run);
+            var prepared = preparation.prepare(run, f18Query);
+            assertEquals(Route.HARNESS, prepared.route());
+            assertNull(prepared.clarification());
+            assertEquals("resource.lookup", prepared.request().specification().type());
+            assertEquals(Boolean.TRUE, prepared.request().specification().conditions().get("selection_required"));
+            run.cancel();
+        }
+    }
+    @Test void f19ContradictoryVisualRequestClarifiesAtZeroCostWithoutReportWord() {
+        var f19Query = "《如果龙真实存在——AI还原9大文明的巨兽形象》最近7天只要评论和弹幕，绝对不要看视频画面；另外顺便告诉我片尾那个橙色形象到底长什么样？";
+        var model = org.mockito.Mockito.mock(PreparationModelPort.class);
+        try (var f = new HarnessLifecycleTest.Fixture(); var preparation = new PreparationService((i, c) -> Optional.empty(),
+                model, policy(), f.harness)) {
+            org.springframework.test.util.ReflectionTestUtils.setField(preparation, "contextResolver",
+                    new com.tianmu.agent.application.PreparationContextResolver(
+                            (videoId, owner) -> new com.tianmu.agent.query.VideoPagePort.Page(
+                                    Long.toString(videoId), "如果龙真实存在——AI还原9大文明的巨兽形象", 49_000L, null, "tester"),
+                            (q, owner, control) -> new com.tianmu.agent.query.VideoSearchPort.Page(List.of(
+                                    new com.tianmu.agent.query.VideoSearchPort.Candidate("732009", "如果龙真实存在——AI还原9大文明的巨兽形象", 49_000L, java.time.Instant.EPOCH)), 0, false)));
+            var run = new RunState(new AccessScope("demo", "103", Set.of(732009L)), f19Query);
+            f.harness.start(run);
+            var prepared = preparation.prepare(run, f19Query);
+            assertEquals(Route.CLARIFY, prepared.route());
+            assertEquals(0, run.snapshot().preparationCalls());
+            assertNotNull(prepared.clarification());
+            assertTrue(prepared.clarification().contains("不要看") || prepared.clarification().contains("矛盾") || prepared.clarification().contains("冲突"));
+            org.mockito.Mockito.verifyNoInteractions(model);
+            run.cancel();
         }
     }
 }

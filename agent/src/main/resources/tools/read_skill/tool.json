@@ -13,7 +13,7 @@
         "type": "string",
         "minLength": 1,
         "maxLength": 64,
-        "description": "Optional declared reference name returned by read_skill.resources, not a filesystem path or URL. Read the Skill instructions first; omit to load the main instructions."
+        "description": "Optional declared reference name returned by read_skill.resources, not a filesystem path or URL. Read the Skill instructions first; omit to load the main instructions. Never pass resource when resources is empty or when the name was not listed."
       },
       "offset": {
         "type": "integer",

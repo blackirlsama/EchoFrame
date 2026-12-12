@@ -48,10 +48,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jar", required=True, type=Path)
     parser.add_argument("--java", default="java")
-    parser.add_argument("--rule-only", action="store_true", help="Also support validating the explicit deterministic fallback")
+    preparation_modes = parser.add_mutually_exclusive_group()
+    preparation_modes.add_argument("--rule-only", action="store_true", help="Validate the explicit deterministic fallback")
+    preparation_modes.add_argument("--model-first", action="store_true", help="Validate the original parallel preparation path")
     parser.add_argument("--policy-snapshot", action="store_true", help="Validate the v1 writer, effective task policy and exported policy identity")
     parser.add_argument("--artifacts", type=Path, help="Save trace snapshots and report for the standalone trace viewer")
     args = parser.parse_args()
+    mode = "rule-only" if args.rule_only else "legacy-rules" if args.model_first else "ai-first"
     jar = args.jar.resolve(strict=True)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -71,7 +74,9 @@ def main():
             process = subprocess.Popen([args.java, "-Djava.io.tmpdir=" + directory, "-jar", str(jar), "--spring.profiles.active=demo",
                                         f"--server.port={port}", "--server.address=127.0.0.1", "--harness.trace.sink=file",
                                         "--harness.trace.directory=" + str(Path(directory) / "trace"),
-                                        "--agent.preparation.deterministic-routing=" + str(args.rule_only).lower(),
+                                        "--agent.preparation.mode=" + mode,
+                                        "--agent.preparation.report-rule-routing=" + str(not args.model_first).lower(),
+                                        "--agent.preparation.emotion-enabled=" + str(args.model_first).lower(),
                                         "--agent.policy-snapshot.enabled=" + str(args.policy_snapshot).lower()],
                                        cwd=directory, env=environment, stdout=log, stderr=subprocess.STDOUT, **flags)
             try:
@@ -119,12 +124,15 @@ def main():
                         intent = "DANMAKU_REPORT" if "报告" in message else "VIDEO_METRIC"
                         assert run["preparation"]["intent"] == intent, "Intent was not merged into the task"
                         if args.rule_only:
-                            assert run["preparationCalls"] == 0, "Rule-only tasks must skip recognition calls"
+                            assert run["preparationCalls"] == 0, "Rule-routed reports must skip recognition calls"
                             assert {"understanding", "emotion", "rewrite"}.issubset(run["preparation"]["skippedStages"])
                             assert "intent" not in run["preparation"]["skippedStages"], "Rule-based intent must be recorded as executed"
-                        else:
-                            assert run["preparationCalls"] == 3, "Default preparation must execute all three recognition branches"
+                        elif args.model_first:
+                            assert run["preparationCalls"] == 3, "Model-first preparation must execute all three recognition branches"
                             assert {"intent", "understanding", "emotion"}.isdisjoint(run["preparation"]["skippedStages"])
+                        else:
+                            assert run["preparationCalls"] == 1, "Unified preparation must execute once"
+                            assert {"intent", "understanding", "emotion"}.issubset(run["preparation"]["skippedStages"])
                         assert run["preparation"]["specification"] == run["task"]["specification"], "Assembly must preserve prepared conditions"
                     else:
                         assert run["totalModelCalls"] == 0
@@ -135,9 +143,11 @@ def main():
                         assert "event:ARTIFACT_READY" in stream
                         report_path = re.search(r"/api/agent/runs/[a-z0-9-]+/reports/rp_[a-z0-9-]+", run["answer"]["text"]).group()[len("/api/agent"):]
                         code, html = request(base, "GET", report_path)
-                        assert code == 200 and "模拟数据" in html and "完整反馈与统计说明" in html
-                        assert "观众原话与完整建议" in html
-                        assert f"已处理所选范围全部 {value} 条互动" in html, "Report must retain the demo source count"
+                        assert code == 200 and "模拟数据" in html and "data-report-layout='editorial-v3'" in html
+                        assert "四、翻看观众原话" in html
+                        assert f"<span>{int(value):,} 条弹幕</span>" in html, "Report must retain the queried danmaku count in the byline"
+                        assert "0 条评论" not in html, "The danmaku-only report must omit the unread comment source"
+                        assert len(html.encode("utf-8")) <= 256 * 1024, "Report must fit the storage limit"
                         if args.artifacts:
                             args.artifacts.mkdir(parents=True, exist_ok=True)
                             (args.artifacts / "report.html").write_text(html, encoding="utf-8")
@@ -205,13 +215,17 @@ def main():
                         assert rule_intents and all(item.get("preparation.method") == "RULE" and item.get("node.type") != "MODEL" for item in rule_intents), "Explicit intent must use a rule span, not model inference"
                         assert roots[0]["attributes"].get("run.preparation_calls") == 0, "Trace must count actual preparation calls"
                         assert roots[0]["attributes"].get("preparation.skipped_count", 0) >= 3, "Trace must disclose skipped preparation"
-                    else:
+                    elif args.model_first:
                         recognition = [event.get("attributes", {}) for event in run_trace
                                        if event.get("name") in {"agent.prepare.intent", "agent.prepare.emotion", "agent.prepare.clarification"}]
-                        assert len(recognition) == 3, "Default preparation must expose its three real stages"
+                        assert len(recognition) == 3, "Model-first preparation must expose its three real stages"
                         assert all(item.get("preparation.method") == "MODEL" and item.get("preparation.state") == "EXECUTED"
                                    for item in recognition), "Default recognition must not be reported as skipped/rule routing"
                         assert roots[0]["attributes"].get("run.preparation_calls") == 3, "Trace must count the three preparation calls"
+                    else:
+                        planner = [item for item in attrs if item.get("span.type") == "preparation_plan"]
+                        assert len(planner) == 1 and planner[0].get("preparation.method") == "MODEL", "Expected one planner span"
+                        assert roots[0]["attributes"].get("run.preparation_calls") == 1, "Trace must count one preparation call"
                     assert any(item.get("preparation.intent") == "DANMAKU_REPORT" for item in attrs), "Intent is missing from the trace"
                     assert any(item.get("request.route") == "HARNESS" for item in attrs), "Route is missing from the trace"
                     assert any(item.get("finish.type") == "TOOL_DELIVERY" and item.get("run.status") == "SUCCEEDED" for item in attrs), "Terminal delivery is missing from the trace"
@@ -228,7 +242,7 @@ def main():
                         (args.artifacts / "spans.jsonl").write_bytes(trace_file.read_bytes())
                         shutil.copytree(Path(directory) / "trace" / "details", args.artifacts / "details", dirs_exist_ok=True)
                         (args.artifacts / "run.json").write_text(json.dumps({"runId": report_run_id, "traceId": trace_id}), encoding="utf-8")
-    print(json.dumps({"status": "PASS", "preparationMode": "rule-only" if args.rule_only else "parallel", "checks": checks, "reportTrace": trace_summary,
+    print(json.dumps({"status": "PASS", "preparationMode": mode, "checks": checks, "reportTrace": trace_summary,
                       "paidModelCalls": 0, "middlewareRequired": False}))
 
 

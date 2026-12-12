@@ -16,14 +16,21 @@ public final class FeedbackTaskPolicy {
         else throw new AgentException("TASK_CONSTRAINT_VIOLATION","Task has no frozen feedback interval");
         var sources=EnumSet.noneOf(Source.class);for(var s:task.reading().textSources())sources.add(Source.valueOf(s.name()));
         var grounding=task.reading().includes(AnalysisContract.Source.VIDEO)?Grounding.VIDEO_GROUNDED:Grounding.FEEDBACK_ONLY;
-        return new Request(query,sources,grounding,grounding==Grounding.VIDEO_GROUNDED?start:null,grounding==Grounding.VIDEO_GROUNDED?end:null,"feedback-analysis-v1",task.reading().forceReanalysis());
+        String rulesVersion=!task.reading().reportRequired()?com.tianmu.agent.feedback.FeedbackCompression.QUICK_CHAT_VERSION:"feedback-analysis-v1";
+        return new Request(query,sources,grounding,grounding==Grounding.VIDEO_GROUNDED?start:null,grounding==Grounding.VIDEO_GROUNDED?end:null,rulesVersion,task.reading().forceReanalysis(),task.reading().reportFocus());
     }
-    public static Request pipelineRequest(Specification task){var r=request(task);return new Request(r.query(),r.sources(),r.grounding(),r.videoStartMs(),r.videoEndMs(),com.tianmu.agent.feedback.FeedbackPreparationService.VERSION,r.forceReanalysis());}
+    public static Request quickRequest(Specification task){
+        var r=request(task);
+        if(!com.tianmu.agent.feedback.FeedbackCompression.quickChatVersion(r.rulesVersion()))
+            throw new AgentException("TASK_CONSTRAINT_VIOLATION","Quick chat feedback protocol requires reportRequired=false");
+        return r;
+    }
+    public static Request pipelineRequest(Specification task){var r=request(task);return new Request(r.query(),r.sources(),r.grounding(),r.videoStartMs(),r.videoEndMs(),com.tianmu.agent.feedback.FeedbackPreparationService.VERSION,r.forceReanalysis(),r.reportFocus());}
     public static Request compressedRequest(Specification task){return compressedRequest(task,com.tianmu.agent.feedback.FeedbackCompression.FIVE_VERSION);}
     public static Request compressedRequest(Specification task,String version){
         if(!com.tianmu.agent.feedback.FeedbackCompression.representativeVersion(version))
             throw new AgentException("TASK_CONSTRAINT_VIOLATION","Unsupported representative report protocol");
-        var r=request(task);return new Request(r.query(),r.sources(),r.grounding(),r.videoStartMs(),r.videoEndMs(),version,r.forceReanalysis());
+        var r=request(task);return new Request(r.query(),r.sources(),r.grounding(),r.videoStartMs(),r.videoEndMs(),version,r.forceReanalysis(),r.reportFocus());
     }
     public static void require(Specification task,Request supplied){
         if(!request(task).equals(supplied) && !pipelineRequest(task).equals(supplied)

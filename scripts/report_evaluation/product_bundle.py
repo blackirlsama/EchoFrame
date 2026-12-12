@@ -81,6 +81,10 @@ class Bundle:
         return self.manifest["run"]["final_status"]
 
     @property
+    def text_only(self):
+        return _text_only(self.manifest["run"])
+
+    @property
     def delivered(self):
         return self.final_status == "SUCCEEDED" and self.json_bytes is not None
 
@@ -146,7 +150,24 @@ def _validate_manifest(manifest, problems):
             problems.append(f"bad_run_{key}")
     if "receipt" in run and run["receipt"] is not None and not isinstance(run["receipt"], dict):
         problems.append("bad_run_receipt")
-    if status == "SUCCEEDED":
+    if _text_only(run):
+        _check_str(run, "evidence_id", problems)
+        _check_str(run, "answer_text", problems)
+        _check_enum(run.get("receipt_tool"), RECEIPT_TOOLS | {"prepare_feedback_materials"}, "bad_receipt_tool", problems)
+        receipt = run["receipt"]
+        if run.get("receipt_tool") == "prepare_feedback_materials":
+            material = receipt.get("summary")
+            eligible = material.get("eligible") if isinstance(material, dict) else None
+            if not _is_int(eligible) or eligible != 0 or receipt.get("materials_id") != run.get("evidence_id"):
+                problems.append("bad_empty_material_receipt")
+        if receipt.get("evidence_id") != run.get("evidence_id"):
+            problems.append("receipt_evidence_id_mismatch")
+        if receipt.get("chat_summary") != run.get("answer_text") or "/reports/" in str(run.get("answer_text")):
+            problems.append("text_only_answer_mismatch")
+        if any(run.get(field) is not None for field in ("artifact_id", "html_url", "json_url")) or any(
+                key in receipt for key in ("artifact_id", "url", "json_url")):
+            problems.append("unexpected_artifact_without_feedback")
+    elif status == "SUCCEEDED":
         for key in ("artifact_id", "evidence_id", "json_url", "html_url"):
             if not isinstance(run.get(key), str) or not run[key].strip():
                 problems.append(f"missing_run_{key}")
@@ -166,6 +187,11 @@ def _validate_manifest(manifest, problems):
                     problems.append(f"artifact_url_mismatch:{key}")
     elif run.get("artifact_id") is not None:
         problems.append("unexpected_artifact_without_success")
+
+
+def _text_only(run):
+    receipt = run.get("receipt")
+    return run.get("final_status") == "SUCCEEDED" and isinstance(receipt, dict) and receipt.get("status") == "NO_FEEDBACK"
 
 
 _RECEIPT_COMMON = ("status", "evidence_id", "artifact_id", "url", "demo")
@@ -326,9 +352,10 @@ def _validate_report(report, problems):
     method = report.get("method")
     if not isinstance(method, dict):
         problems.append("report_bad_method")
+    elif "originalSearchPool" in report or "eligible_comments" in method or "eligible_danmaku" in method:
+        _validate_creator_counts(method, report.get("originalSearchPool"), problems)
     else:
-        # FeedbackCompression.summary() and FeedbackReportJson.build always emit these, and the
-        # adapter's reconciliation consumes them, so an absent key is not a legal empty report.
+        # Archived product captures used the internal material counts in the JSON response.
         for key in ("raw", "topics", "unclassified", "eligible", "representatives",
                     "raw_comments", "raw_danmaku"):
             if not _is_int(method.get(key)) or method[key] < 0:
@@ -415,6 +442,28 @@ def _validate_report(report, problems):
     _validate_report_relations(report, problems)
 
 
+def _validate_creator_counts(method, originals, problems):
+    expected = {"COMMENT": "eligible_comments", "DANMAKU": "eligible_danmaku"}
+    keys = ("topics", *expected.values())
+    for key in keys:
+        if not _is_int(method.get(key)) or method[key] < 0:
+            problems.append(f"method_bad_{key}")
+    if method.keys() - keys:
+        problems.append("creator_report_contains_internal_method")
+    if not isinstance(originals, list):
+        problems.append("report_bad_originalSearchPool")
+        return
+    counts = dict.fromkeys(expected, 0)
+    for row in originals:
+        if (not isinstance(row, dict) or row.keys() != {"text", "source", "playbackMs", "likes", "createdAt"}
+                or not isinstance(row["text"], str) or row["source"] not in ("COMMENT", "DANMAKU")):
+            problems.append("report_bad_original_record")
+            return
+        counts[row["source"]] += 1
+    if any(method.get(key) != counts[source] for source, key in expected.items()):
+        problems.append("original_counts_disagree_with_sources")
+
+
 def _validate_report_relations(report, problems):
     """Cross-field relations supported by FeedbackReportJson.build and confirmed on real captures."""
     method = report.get("method")
@@ -471,7 +520,7 @@ def load_bundle(root):
     problems = []
     _validate_manifest(manifest, problems)
     run = manifest.get("run") if isinstance(manifest.get("run"), dict) else {}
-    delivered = run.get("final_status") == "SUCCEEDED"
+    delivered = run.get("final_status") == "SUCCEEDED" and not _text_only(run)
     responses = manifest.get("responses")
     if not isinstance(responses, dict):
         problems.append("bad_responses")
@@ -487,6 +536,8 @@ def load_bundle(root):
             if delivered:
                 delivery_problems.append(f"missing_response:{where}")
             continue
+        if _text_only(run):
+            problems.append("unexpected_response_without_feedback:" + where)
         _validate_response(record, problems, where)
         data = _read_bound(anchor, record, problems, where, missing=delivery_problems)
         if where == "json":

@@ -7,13 +7,19 @@ import java.nio.file.*;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.Supplier;
 
 /** Resolves published or owned database references, never model-supplied media URLs. */
 public final class BusinessVideoContent {
+    private static final int MAX_SAMPLE_FRAMES = 12;
     public record Source(long videoId, String sourceVersion, long durationMs) {}
     public record Frame(long atMs, String jpegBase64) {}
     public record Media(Source source, long startMs, long endMs, List<Frame> frames, String audioBase64) {}
     private record Resolved(Source source, String object, long bytes) {}
+    @FunctionalInterface
+    private interface Extraction<T> {
+        T run(Path input, Path temporary, Instant deadline) throws Exception;
+    }
     private final JdbcTemplate db;
     private final MinioClient minio;
     private final String bucket;
@@ -50,46 +56,41 @@ public final class BusinessVideoContent {
         catch (Exception e) { throw new BridgeException("VIDEO_SOURCE_UNAVAILABLE", 503); }
     }
     public Media sample(BusinessAuthentication.Principal principal, long videoId, String version, long start, long end) {
-        return sample(() -> resolve(principal, videoId), videoId, version, start, end, false);
+        return sample(principal, videoId, version, start, end, MAX_SAMPLE_FRAMES);
+    }
+    public Media sample(BusinessAuthentication.Principal principal, long videoId, String version, long start, long end, int maxFrames) {
+        if (maxFrames < 1 || maxFrames > MAX_SAMPLE_FRAMES) throw new BridgeException("INVALID_ARGUMENTS", 400);
+        return sample(() -> resolve(principal, videoId), version, start, end, false, maxFrames);
     }
     public Media publicSample(long videoId, String version, long start, long end) {
-        return sample(() -> resolvePublic(videoId), videoId, version, start, end, false);
+        return sample(() -> resolvePublic(videoId), version, start, end, false, MAX_SAMPLE_FRAMES);
     }
     public Media publicAudioSample(long videoId, String version, long start, long end) {
-        return sample(() -> resolvePublic(videoId), videoId, version, start, end, true);
+        return sample(() -> resolvePublic(videoId), version, start, end, true, 0);
     }
-    private Media sample(java.util.function.Supplier<Resolved> resolver, long videoId, String version, long start, long end, boolean audioOnly) {
+    public Frame exactFrame(BusinessAuthentication.Principal principal, long videoId, String version, long atMs) {
+        Supplier<Resolved> resolver = () -> resolve(principal, videoId);
+        Resolved resolved = resolver.get();
+        requireVersion(resolved, version);
+        if (atMs < 0 || atMs >= resolved.source().durationMs()) throw new BridgeException("INVALID_PLAYBACK_RANGE", 400);
+        return extract(resolver, resolved, (input, temporary, deadline) -> {
+            Frame frame = frame(input, temporary.resolve("frame.jpg"), atMs, deadline);
+            requireVersion(resolver.get(), version);
+            return frame;
+        });
+    }
+    private Media sample(Supplier<Resolved> resolver, String version, long start, long end, boolean audioOnly, int maxFrames) {
         Resolved resolved = resolver.get();
         Source source = resolved.source();
-        if (!source.sourceVersion().equals(version)) throw new BridgeException("VIDEO_VERSION_CHANGED", 409);
+        requireVersion(resolved, version);
         if (start < 0 || end <= start || end > source.durationMs()
                 || (end - start > 120_000 && (audioOnly || start != 0 || end != source.durationMs()))) throw new BridgeException("INVALID_PLAYBACK_RANGE", 400);
-        if (!slots.tryAcquire()) throw new BridgeException("VIDEO_PROCESSOR_BUSY", 503);
-        Path temp = null;
-        Instant deadline = Instant.now().plusSeconds(50);
-        try {
-            temp = Files.createTempDirectory("tianmu-video-");
-            Path input = temp.resolve("input." + resolved.object().substring(resolved.object().lastIndexOf('.') + 1));
-            try (var in = minio.getObject(GetObjectArgs.builder().bucket(bucket).object(resolved.object()).build());
-                 var out = Files.newOutputStream(input)) {
-                byte[] buffer = new byte[65536]; long total = 0; int read;
-                while ((read = in.read(buffer)) >= 0) {
-                    check(deadline); total += read;
-                    if (total > resolved.bytes()) throw new BridgeException("VIDEO_VERSION_CHANGED", 409);
-                    out.write(buffer, 0, read);
-                }
-                if (total != resolved.bytes()) throw new BridgeException("VIDEO_VERSION_CHANGED", 409);
-            }
-            if (!resolver.get().source().sourceVersion().equals(version)) throw new BridgeException("VIDEO_VERSION_CHANGED", 409);
+        return extract(resolver, resolved, (input, temp, deadline) -> {
             List<Frame> frames = new ArrayList<>();
-            int count = audioOnly ? 0 : (int)Math.min(12, Math.max(1, (end - start + 999) / 1000));
+            int count = (int)Math.min(maxFrames, Math.max(1, (end - start + 999) / 1000));
             for (int i = 0; i < count; i++) {
                 long at = start + (end - start) * (2L * i + 1) / (2L * count);
-                Path frame = temp.resolve("frame-" + i + ".jpg");
-                process(List.of("ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,avi", "-threads", "1", "-ss", seconds(at),
-                        "-i", input.toString(), "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=640:360:force_original_aspect_ratio=decrease", "-q:v", "7", "-threads", "1", frame.toString()), deadline);
-                if (!Files.exists(frame) || Files.size(frame) > 100_000 || Files.size(frame) < 1) throw new BridgeException("VIDEO_FRAME_UNAVAILABLE", 422);
-                frames.add(new Frame(at, Base64.getEncoder().encodeToString(Files.readAllBytes(frame))));
+                frames.add(frame(input, temp.resolve("frame-" + i + ".jpg"), at, deadline));
             }
             String audio = "";
             if (end - start <= 120_000) {
@@ -106,6 +107,30 @@ public final class BusinessVideoContent {
             }
             if (audioOnly && audio.isBlank()) throw new BridgeException("VIDEO_AUDIO_UNAVAILABLE", 422);
             return new Media(source, start, end, List.copyOf(frames), audio);
+        });
+    }
+    private static void requireVersion(Resolved resolved, String version) {
+        if (!resolved.source().sourceVersion().equals(version)) throw new BridgeException("VIDEO_VERSION_CHANGED", 409);
+    }
+    private <T> T extract(Supplier<Resolved> resolver, Resolved resolved, Extraction<T> extraction) {
+        if (!slots.tryAcquire()) throw new BridgeException("VIDEO_PROCESSOR_BUSY", 503);
+        Path temp = null;
+        Instant deadline = Instant.now().plusSeconds(50);
+        try {
+            temp = Files.createTempDirectory("tianmu-video-");
+            Path input = temp.resolve("input." + resolved.object().substring(resolved.object().lastIndexOf('.') + 1));
+            try (var in = minio.getObject(GetObjectArgs.builder().bucket(bucket).object(resolved.object()).build());
+                 var out = Files.newOutputStream(input)) {
+                byte[] buffer = new byte[65536]; long total = 0; int read;
+                while ((read = in.read(buffer)) >= 0) {
+                    check(deadline); total += read;
+                    if (total > resolved.bytes()) throw new BridgeException("VIDEO_VERSION_CHANGED", 409);
+                    out.write(buffer, 0, read);
+                }
+                if (total != resolved.bytes()) throw new BridgeException("VIDEO_VERSION_CHANGED", 409);
+            }
+            requireVersion(resolver.get(), resolved.source().sourceVersion());
+            return extraction.run(input, temp, deadline);
         } catch (BridgeException e) { throw e; }
         catch (Exception e) { throw new BridgeException("VIDEO_EXTRACTION_UNAVAILABLE", 503); }
         finally {
@@ -114,6 +139,12 @@ public final class BusinessVideoContent {
             } catch (Exception ignored) {}
             slots.release();
         }
+    }
+    private static Frame frame(Path input, Path output, long at, Instant deadline) throws Exception {
+        process(List.of("ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov,matroska,webm,avi", "-threads", "1", "-ss", seconds(at),
+                "-i", input.toString(), "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=640:360:force_original_aspect_ratio=decrease", "-q:v", "7", "-threads", "1", output.toString()), deadline);
+        if (!Files.exists(output) || Files.size(output) > 100_000 || Files.size(output) < 1) throw new BridgeException("VIDEO_FRAME_UNAVAILABLE", 422);
+        return new Frame(at, Base64.getEncoder().encodeToString(Files.readAllBytes(output)));
     }
     private static String seconds(long millis) { return String.format(Locale.ROOT, "%.3f", millis / 1000.0); }
     private static void check(Instant deadline) {

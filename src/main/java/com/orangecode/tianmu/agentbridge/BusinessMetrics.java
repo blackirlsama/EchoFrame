@@ -16,26 +16,64 @@ public final class BusinessMetrics {
         String type=db.queryForObject("SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='video' AND COLUMN_NAME='create_time'",String.class);
         if(!Set.of("timestamp","datetime").contains(type))throw new BridgeException("UNSUPPORTED_TIME_COLUMN",503);
         ZoneId storage="timestamp".equals(type)?ZoneOffset.UTC:ZoneId.of(config.datetimeStorageZone());
-        var args=new ArrayList<Object>();args.add(Long.parseLong(principal.userId()));args.add(query.strip());
+        var args=new ArrayList<Object>();args.add(Long.parseLong(principal.userId()));
         String dates="";
         if(start!=null){dates=" AND create_time>=? AND create_time<?";args.add(BusinessDanmakuAnalysis.wall(start.atStartOfDay(),storage));args.add(BusinessDanmakuAnalysis.wall(end.atStartOfDay(),storage));}
-        args.add(limit+1);args.add(offset);
-        var found=db.query("SELECT video_id,title,duration,create_time FROM video WHERE user_id=? AND is_delete=0 AND LOCATE(?,COALESCE(title,''))>0"+dates+" ORDER BY create_time DESC,video_id DESC LIMIT ? OFFSET ?",
-                (rs,n)->new VideoCandidate(Long.toString(rs.getLong("video_id")),Objects.toString(rs.getString("title"),""),Math.max(0,Math.round(rs.getDouble("duration")*1000)),rs.getTimestamp("create_time",Calendar.getInstance(TimeZone.getTimeZone(storage))).toInstant()),args.toArray());
+        String scoped="SELECT video_id,title,duration,create_time FROM video WHERE user_id=? AND is_delete=0"+dates;
+        String order=" ORDER BY create_time DESC,video_id DESC";
+        var exactArgs=new ArrayList<>(args);
+        exactArgs.add(query.strip());exactArgs.add(limit+1);exactArgs.add(offset);
+        String exactQuery=scoped+" AND LOCATE(?,COALESCE(title,''))>0"+order+" LIMIT ? OFFSET ?";
+        var found=db.query(exactQuery,(rs,n)->videoCandidate(rs,storage),exactArgs.toArray());
+        if(found.isEmpty() && !query.isBlank()){
+            // Exhausting a literal result page must not switch the client into another match tier.
+            exactArgs.set(exactArgs.size()-1,0);
+            exactArgs.set(exactArgs.size()-2,1);
+            if(offset==0 || db.query(exactQuery,(rs,n)->videoCandidate(rs,storage),exactArgs.toArray()).isEmpty())
+                found=normalizedVideoMatches(scoped+order,args,storage,new VideoTitleSearch(query),offset,limit);
+        }
         boolean more=found.size()>limit;var items=List.copyOf(found.subList(0,Math.min(limit,found.size())));return new VideoMatches(items,offset+items.size(),more);
     }
-    public record Page(String videoId,String title,long durationMs,String coverDataUrl) {}
+    private List<VideoCandidate> normalizedVideoMatches(String sql,List<Object> arguments,ZoneId storage,
+            VideoTitleSearch matcher,int offset,int limit){
+        return db.query(sql,rs->{
+            var strict=new ArrayList<VideoCandidate>();
+            var loose=new ArrayList<VideoCandidate>();
+            int strictCount=0;
+            while(rs.next()){
+                String title=Objects.toString(rs.getString("title"),"");
+                int rank=matcher.normalizedRank(title);
+                if(rank==VideoTitleSearch.NORMALIZED && strictCount++>=offset){
+                    strict.add(videoCandidate(rs,storage));
+                    if(strict.size()>limit)break;
+                }
+                if(rank==VideoTitleSearch.LOOSE)loose.add(videoCandidate(rs,storage));
+            }
+            if(strictCount>0)return strict;
+            loose.sort(Comparator.comparingInt((VideoCandidate c)->matcher.matchScore(c.title())).reversed());
+            int from=Math.min(offset,loose.size());
+            int to=Math.min(from+limit+1,loose.size());
+            return loose.subList(from,to);
+        },arguments.toArray());
+    }
+    private static VideoCandidate videoCandidate(ResultSet rs,ZoneId storage)throws SQLException{
+        return new VideoCandidate(Long.toString(rs.getLong("video_id")),Objects.toString(rs.getString("title"),""),
+                Math.max(0,Math.round(rs.getDouble("duration")*1000)),
+                rs.getTimestamp("create_time",Calendar.getInstance(TimeZone.getTimeZone(storage))).toInstant());
+    }
+    public record Page(String videoId,String title,long durationMs,String coverDataUrl,String creatorNickname) {}
     private java.util.function.Function<String,String> coverImages=url->"";
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     public void reportCovers(com.orangecode.tianmu.application.ReportCoverImages images){coverImages=images::read;}
 
     public Page page(BusinessAuthentication.Principal principal,long videoId) {return page(principal,videoId,false);}
     public Page page(BusinessAuthentication.Principal principal,long videoId,boolean includeCover) {
-        var rows = db.queryForList("SELECT title,duration,cover_url FROM video WHERE video_id=? AND (status=2 OR user_id=?) AND is_delete=0",videoId,Long.parseLong(principal.userId()));
+        var rows = db.queryForList("SELECT v.title,v.duration,v.cover_url,u.nickname FROM video v LEFT JOIN `user` u ON u.user_id=v.user_id WHERE v.video_id=? AND (v.status=2 OR v.user_id=?) AND v.is_delete=0",videoId,Long.parseLong(principal.userId()));
         if (rows.size()!=1) throw new BridgeException("FORBIDDEN",403);
         var row = rows.get(0);
         long duration = row.get("duration") instanceof Number number && Double.isFinite(number.doubleValue()) ? Math.max(0,Math.round(number.doubleValue()*1000)) : 0;
-        return new Page(Long.toString(videoId),Objects.toString(row.get("title"),""),duration,includeCover?coverImages.apply(Objects.toString(row.get("cover_url"),"")):"");
+        return new Page(Long.toString(videoId),Objects.toString(row.get("title"),""),duration,includeCover?coverImages.apply(Objects.toString(row.get("cover_url"),"")):"",
+                BusinessDanmakuAnalysis.redact(Objects.toString(row.get("nickname"),"")));
     }
     public record Metric(long videoId, LocalDate date, String metric, long value, String metricVersion,
             String source, Instant dataAsOf, String timezone, boolean complete, boolean demo) {}

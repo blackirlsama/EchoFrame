@@ -3,12 +3,48 @@ package com.tianmu.agent.application;
 import com.tianmu.agent.adapters.storage.MemoryRunRepository;
 import com.tianmu.agent.core.*;
 import com.tianmu.agent.core.AgentTypes.*;
+import com.tianmu.agent.feedback.FeedbackAnalysisService;
+import com.tianmu.agent.runtime.control.CallControl;
+import com.tianmu.agent.runtime.store.ReportStore;
 import java.time.*;
 import java.util.*;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 class HistoricalReportReaderTest {
+    @Test void completedRankedQuotesOfferAReportWithoutGeneratingOne() {
+        var owner = new AccessScope("demo", "alice", Set.of(1001L));
+        var runId = UUID.randomUUID();
+        var jobId = UUID.randomUUID();
+        var date = LocalDate.of(2026, 10, 9).atStartOfDay();
+        var request = new FeedbackAnalysis.Request(new DanmakuTypes.Query(1001L, date, date.plusDays(1)),
+                Set.of(FeedbackAnalysis.Source.COMMENT), FeedbackAnalysis.Grounding.FEEDBACK_ONLY,
+                null, null, "historical-test-v1");
+        var cutoff = Instant.parse("2026-10-09T16:00:00Z");
+        var binding = new FeedbackAnalysis.Binding(jobId, request, new FeedbackAnalysis.Counts(1, 0, 0, 0, 1),
+                cutoff, "fixture", "fixture", "fixture");
+        var evidence = new Evidence("saved", runId, owner, null, null, null, null, null, binding);
+        var description = new ReportStore.Description(evidence.id(), cutoff.plusSeconds(3600L), "fixture");
+        var source = new HistoricalReportReader.Source(null, description, evidence, Set.of(1001L), owner);
+        var asset = mock(FeedbackAnalysis.Asset.class);
+        var feedback = mock(FeedbackAnalysisService.class);
+        var control = mock(CallControl.class);
+        when(asset.request()).thenReturn(request);
+        when(feedback.historicalAsset(jobId, owner)).thenReturn(asset);
+        var unit = new FeedbackAnalysis.Unit("C:1", FeedbackAnalysis.Source.COMMENT, "1", "拍摄过程很清楚",
+                "", false, null, "viewer", cutoff.minusSeconds(3600L), 12L);
+        var original = new FeedbackAnalysisService.HistoricalQuote(unit, null);
+        when(feedback.historicalQuotes(asset, "拍摄", null, 1, 0, 10, control))
+                .thenReturn(new FeedbackAnalysisService.HistoricalQuotes(List.of(original), 1, 0));
+        var result = new HistoricalReportReader(null, null, feedback)
+                .deliverQuotes(source, evidence.id(), "拍摄", null, 1, 0, 10, control);
+        assertTrue(result.terminalAnswer().text().contains("生成专题报告"));
+        assertTrue(result.terminalAnswer().text().contains("12 赞"));
+        assertTrue(result.terminalAnswer().userOnlyText());
+        assertEquals(Map.of("historical", true, "matched_records", 1, "next_offset", 1, "complete", true), result.data());
+    }
+
     @Test void readsTheExactSavedSourceAndPreservesHistoricalTimeWithoutModels(){
         var repo=new MemoryRunRepository();var owner=new AccessScope("demo","alice",Set.of(1001L,1002L));
         var run=repo.create("视频报告",owner,null,null,null).run();run.start();

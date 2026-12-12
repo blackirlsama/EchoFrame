@@ -540,6 +540,16 @@ public final class EvaluationFeeLedger implements EvaluationFeeGate.Admission, A
         return new Handle(record.path("reservation_id").asText());
     }
 
+    /** Reserves an explicitly priced vector exit. The caller supplies that protocol's input bound. */
+    public EvaluationFeeGate.Reservation admitFeedbackVector(String role, String host, String model,
+                                                              long inputTokenCeiling) {
+        if (!"embedding".equals(role) && !"rerank".equals(role)) {
+            throw new Blocked("FEE_ADMISSION_REFUSED: unknown feedback vector exit");
+        }
+        var record = admit(role + ":" + host + ":" + model, model, inputTokenCeiling, 1, role);
+        return new Handle(record.path("reservation_id").asText());
+    }
+
     @Override public EvaluationFeeGate.Reservation admitVideo(String provider, String path) {
         // The dedicated coding-plan VLM contract and the audio transcription exit expose no verified
         // billing unit or per-call ceiling, so an armed gate refuses them outright.

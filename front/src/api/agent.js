@@ -1,5 +1,6 @@
 import { useUserStore } from '@/store/user'
 import { reportPath, sseDecoder, validRunId } from '@/agent/protocol.mjs'
+import { myVideosPath } from '@/agent/video-picker.mjs'
 import { readRunSnapshot } from '@/agent/run-clock.mjs'
 import { notifyMemoryChanged } from '@/lib/memory-events.mjs'
 
@@ -193,7 +194,7 @@ export async function getAgentReport(runId, path, signal) {
   const response = await request(path, { signal })
   if (!response.headers.get('content-type')?.includes('text/html'))
     throw new Error('报告格式不正确')
-  return response.text()
+  return {html: await response.text(), policy: response.headers.get('content-security-policy')}
 }
 export async function getAgentReportJson(runId, path, signal) {
   if (!reportPath(runId, path)) throw new Error('无效的报告链接')
@@ -218,6 +219,10 @@ export async function getSessionMessages(sessionId, before, signal) {
 }
 
 export async function getAssistantModels(signal) { return (await request('/api/agent/models', {signal})).json() }
+
+export async function getMyVideos(params = {}, signal) {
+  return (await request(myVideosPath(params), { signal })).json()
+}
 
 export async function videoContentIndex(videoId, method = 'GET', signal) {
   if (!/^[1-9][0-9]{0,18}$/.test(videoId)) throw new Error('无效的视频 ID');

@@ -18,7 +18,15 @@ public final class DanmakuReportSpecificationResolver implements TaskSpecificati
     }
     public Optional<Clarification> validate(Input input) {
         if (!DanmakuReportTask.requested(input.targetedQuery())) return Optional.empty();
-        try { DanmakuReportTask.parse(input.targetedQuery(), input.businessDate(), input.requestedAt().atZone(ZoneId.of("Asia/Shanghai"))).checkTime(Instant.now()); return Optional.empty(); }
-        catch (RuntimeException e) { return Optional.of(new Clarification(true, "请明确一个视频ID和有效起止时间（最近30天）；不填时间时默认全量弹幕和评论。")); }
+        try { DanmakuReportTask.parse(input.targetedQuery(), input.businessDate(), input.requestedAt().atZone(ZoneId.of("Asia/Shanghai"))).checkTime(input.requestedAt()); return Optional.empty(); }
+        catch (com.tianmu.agent.core.AgentException e) {
+            if(!"DATE_OUT_OF_RANGE".equals(e.code()))throw e;
+            return Optional.of(new Clarification(true,TaskTimeText.REPORT_TIME_GUIDANCE));
+        }
+        catch (RuntimeException e) {
+            if(TaskTimeText.isAlwaysForwardedGuidance(e.getMessage()) || TaskTimeText.UNPARSED_REPORT_TIME_GUIDANCE.equals(e.getMessage()))
+                return Optional.of(new Clarification(true,e.getMessage()));
+            return Optional.of(new Clarification(true, "请明确一个视频ID和有效起止时间（最近30天）；不填时间时默认全量弹幕和评论。"));
+        }
     }
 }

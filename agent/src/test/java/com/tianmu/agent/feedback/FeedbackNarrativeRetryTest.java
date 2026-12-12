@@ -80,4 +80,87 @@ class FeedbackNarrativeRetryTest {
         assertEquals(1,stored.correction().round(),"Network retry reuses the same input");assertEquals(2,FeedbackAnalysisService.nextCorrection(stored,failure).round());
         var old=json.valueToTree(first);((com.fasterxml.jackson.databind.node.ObjectNode)old).remove("round");var legacy=json.treeToValue(old,Correction.class);var legacyInput=new Input(initial.kind(),List.of(),List.of(),null,legacy);assertEquals(0,legacy.round());assertEquals("LEGACY_UNKNOWN",FeedbackAnalysisService.correctionAttributes(legacyInput).get("correction.round_state"));assertFalse(FeedbackAnalysisService.correctionAttributes(legacyInput).containsKey("correction.round"));
     }
+
+    enum WritingFailure { INVALID_PROSE, MISSING_TOPICS_THEN_SUCCESS, MISSING_TOPICS_TWICE }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(WritingFailure.class)
+    void rerankedWritingRetriesOnceAndPreservesConfirmedMaterial(WritingFailure failure,@TempDir Path directory)
+            throws Exception {
+        var writeCalls = new AtomicInteger();
+        var json = new ObjectMapper().findAndRegisterModules();
+        var jobs = new MemoryFeedbackJobStore();
+        var objects = new FeedbackObjects(new FileObjectStore(directory), json);
+        var owner = new AccessScope("t", "u", Set.of(730013L));
+        FeedbackSnapshotPort source = new FeedbackSnapshotPort() {
+            public void authorize(AccessScope caller, long video) {}
+            public Receipt export(Request req, AccessScope caller, CallControl c, java.util.function.Consumer<List<Unit>> sink) {
+                return new Receipt(Instant.now(), new Counts(1, 0, 0, 0, 1));
+            }
+        };
+        var model = new FeedbackModels() {
+            public String modelName() { return "fixture"; }
+            public String policyHash() { return "fixture-policy"; }
+            public String rerankConfirmationHash() { return "fixture-rerank"; }
+            public List<Proposal> analyze(Input in, CallControl c) { return List.of(); }
+            public List<Proposal> confirmReranked(Input in, CallControl c) {
+                return List.of(new Proposal("T1", "电池兼容性", "观众询问电池兼容。", "",
+                        List.of("D:788"), new Selection(List.of("D:788"), List.of(1055_000L), "COHERENT", true, "确认")));
+            }
+            public ReportDraft writeReportDraft(Input in, CallControl c) {
+                int attempt = writeCalls.incrementAndGet();
+                assertNotNull(in.video(), "Video facts must survive retry");
+                if (attempt == 1) {
+                    assertNull(in.correction());
+                    if(failure!=WritingFailure.INVALID_PROSE)return new ReportDraft(List.of("已写总览。"),List.of());
+                    return new ReportDraft(List.of("参见C1讨论。"), List.of(new Proposal("T1", "电池兼容性",
+                            "观众反馈电池限制。", "", List.of(in.children().get(0).id()))));
+                }
+                assertNotNull(in.correction());
+                assertEquals(failure==WritingFailure.INVALID_PROSE?"NARRATIVE_INTERNAL_REFERENCE":FeedbackReportWriting.MISSING_TOPICS,
+                        in.correction().issue());
+                assertEquals(1, in.correction().round());
+                assertEquals(List.of("D:788"),in.children().get(0).members());
+                if(failure==WritingFailure.MISSING_TOPICS_TWICE)return new ReportDraft(List.of("仍然只有总览。"),List.of());
+                return new ReportDraft(List.of("观众聚焦旧电池兼容性。"), List.of(new Proposal("T1", "电池兼容性",
+                        "观众反馈旧电池在机身受到限制。", "", List.of(in.children().get(0).id()),
+                        null, "纠结", "", null, "17:35 画面展示LP-E6P电池。")));
+            }
+        };
+        var runtime = new FeedbackRuntimeProperties(90, 60, 30, 2, 0, 0, 600, 2, 4, 30, 500, 8192, 32, 3600,
+                5000, 100, 5, 5, 30, 5, 100);
+        var service = new FeedbackAnalysisService(jobs, objects, source, model, FeedbackPolicy.defaults(), runtime);
+        service.rerankCompressionRevision("rev");
+        var video = new VideoContent.Facts("video-content-v1", 730013L, "v1", 0, 1_100_000L, "相机评测。",
+                List.of(new VideoContent.Moment(1055_000L, "桌面摆放佳能LP-E6P电池。")), "", "SAMPLED_FRAMES",
+                List.of(1055_000L), "vision", Instant.EPOCH);
+        var request = new Request(new DanmakuTypes.Query(730013L, WINDOW_START, WINDOW_START.plusDays(1)),
+                EnumSet.allOf(Source.class), Grounding.VIDEO_GROUNDED, null, null, FeedbackCompression.RERANK_VERSION);
+        var deadline = Instant.now().plusSeconds(20);
+        var job = service.submit(UUID.randomUUID(), owner, request, video, deadline);
+        var group = new Group("D:788", Source.DANMAKU, "原厂电池限制功能", "", false, 1075_530L, 1,
+                List.of("D:788"), "D1");
+        var blob = objects.put(job.id(), new Input(WorkKind.CLASSIFY, List.of(group), List.of(), video));
+        service.initializeCompressed(job,
+                new Snapshot("feedback-snapshot-v1", Instant.now(), new Counts(0, 1, 0, 0, 1), List.of(), "a".repeat(64)),
+                video, List.of(blob));
+
+        while (jobs.get(job.id()).phase() != Phase.READY && jobs.get(job.id()).phase() != Phase.FAILED
+                && Instant.now().isBefore(deadline)) {
+            service.advance(job.id());
+            Thread.sleep(10);
+        }
+        assertEquals(2, writeCalls.get());
+        if(failure==WritingFailure.MISSING_TOPICS_TWICE){
+            assertEquals(Phase.FAILED,jobs.get(job.id()).phase());
+            assertEquals("INVALID_ANALYSIS",jobs.get(job.id()).errorCode());
+            assertNull(jobs.get(job.id()).asset());
+            service.advance(job.id());
+            assertEquals(2,writeCalls.get(),"A third write is never dispatched");
+            return;
+        }
+        assertEquals(Phase.READY, jobs.get(job.id()).phase(), () -> String.valueOf(jobs.get(job.id()).errorCode()));
+        var written = objects.get(jobs.completedLevel(job.id(), 1).get(0).result(), ResultNode.class);
+        assertEquals("17:35 画面展示LP-E6P电池。", written.topics().get(0).videoComparison());
+    }
 }

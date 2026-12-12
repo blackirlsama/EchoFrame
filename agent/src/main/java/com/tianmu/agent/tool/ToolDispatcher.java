@@ -57,7 +57,7 @@ public class ToolDispatcher {
     public List<ToolDefinition> definitions(RunState run) {
         return registry.definitions(run.execution().activeSkills(), snapshotTools(run)).stream()
                 .filter(d -> !d.name().equals("analyze_feedback") || preparation==null || run.task()==null
-                        || !run.task().specification().reading().reportRequired()
+                        || run.task().specification().reading()==null || !run.task().specification().reading().reportRequired()
                         || run.execution().exchanges().stream().anyMatch(e->e.call().name().equals("analyze_feedback")))
                 .filter(t -> permitted(t.name(), run)).toList();
     }
@@ -82,7 +82,7 @@ public class ToolDispatcher {
         boolean compressed=run.task()!=null && run.task().resourceVersions().containsKey(com.tianmu.agent.application.TaskAssembler.COMPRESSION_RESOURCE)
                 && run.task().specification().reading()!=null && run.task().specification().reading().reportRequired();
         if(Set.of("prepare_feedback_materials","generate_feedback_report").contains(name) && !compressed)return false;
-        if(compressed && Set.of("analyze_comments","analyze_danmaku","create_feedback_report","analyze_feedback").contains(name))return false;
+        if(compressed && Set.of("analyze_comments","analyze_danmaku","create_feedback_report","analyze_feedback","search_feedback").contains(name))return false;
         return com.tianmu.agent.access.AssistantToolAccess.permits(name, run.owner) && com.tianmu.agent.application.AnalysisExecutionPolicy.permits(name, run.task() == null ? null : run.task().specification());
     }
     private static Evidence bindFeedback(RunState run,com.tianmu.agent.core.FeedbackAnalysis.Asset asset){return com.tianmu.agent.application.FeedbackEvidenceBinding.bind(run,asset);}
@@ -118,15 +118,21 @@ public class ToolDispatcher {
     public static final String BATCH_GROUP_TOOL="*batch*";
     public void checkBatch(List<ToolCall> calls,RunState run) {
         if(calls.size()<2 || calls.size()>4)throw new AgentException("INVALID_DECISION","Native read batch must contain two to four calls");
-        Set<ToolCall> unique=new HashSet<>();
         for(var call:calls) {
             if (!permitted(call.name(), run)) throw new AgentException("TASK_CONSTRAINT_VIOLATION", "Tool is outside the frozen source selection");
             var tool=registry.admit(call.name(),run.execution().activeSkills(),snapshotTools(run));
-            if(!tool.batchable() || !unique.add(new ToolCall(call.name(),call.arguments())))
+            if(!tool.batchable())
                 throw new AgentException("INVALID_DECISION","Only distinct independent reads can share a native tool batch");
+        }
+        Set<ToolCall> unique=new HashSet<>();
+        boolean duplicate=false;
+        for(var call:calls) {
             var validation=ToolArguments.inspect(call,registry.definition(call.name()));
             if(!validation.valid())throw new BatchInputRejected(call.name(),validation);
+            if(!unique.add(new ToolCall(call.name(),call.arguments())))duplicate=true;
         }
+        if(duplicate)
+            throw new BatchAdmissionRejected("No tool in this batch ran because duplicate calls with identical arguments were requested. Merge or deduplicate identical calls and retry.");
         if(calls.stream().anyMatch(c->registry.get(c.name()).suspensionGroup()!=null)) {
             if(calls.stream().map(ToolCall::name).distinct().count()!=calls.size())
                 throw new AgentException("INVALID_DECISION","Source preparation batches contain one call per selected source only");
@@ -144,9 +150,31 @@ public class ToolDispatcher {
         if(outcome instanceof Completed completed)return completed.result();
         throw new AgentException("INVALID_ARGUMENTS","Tool arguments do not match the declared schema");
     }
+    private void checkReportTimeWindow(com.tianmu.agent.core.TaskTypes.PreparedTask task){
+        if(task!=null && task.specification().typed() instanceof com.tianmu.agent.core.TaskConditions.Report report)
+            report.query().checkTime(feedback==null?java.time.Instant.now():feedback.businessNow());
+    }
+
+    private Optional<ToolResult> screenReportBeforeVision(RunState run, long videoId, com.tianmu.agent.runtime.store.EvidenceStore store) {
+        if (preparation==null || !com.tianmu.agent.application.FeedbackMaterialEvidence.pureReport(run.task())) return Optional.empty();
+        var spec=run.task().specification();
+        var request=run.task().resourceVersions().containsKey(com.tianmu.agent.application.TaskAssembler.COMPRESSION_RESOURCE)
+                ? com.tianmu.agent.application.FeedbackTaskPolicy.compressedRequest(spec,preparation.reportRulesVersion(run.id))
+                : com.tianmu.agent.application.FeedbackTaskPolicy.pipelineRequest(spec);
+        run.checkpoint();run.verifyMemory();
+        if (videoId!=request.query().videoId() || !run.owner.videoIds().contains(videoId))
+            throw new AgentException("TASK_CONSTRAINT_VIOLATION","Feedback screening requires the frozen report video");
+        var screened=preparation.screenBeforeVision(run.id,run.owner,request,run.callControl());
+        io.opentelemetry.api.trace.Span.current().setAttribute("analysis.vision_skipped_empty_feedback",screened.eligible()==0);
+        return screened.eligible()!=0 ? Optional.empty()
+                : Optional.of(com.tianmu.agent.application.FeedbackMaterialEvidence.bindScreening(run,store,videoId,screened));
+    }
+
     public boolean parallelSafe(ToolCall call,RunState run){
         var tool=registry.admit(call.name(),run.execution().activeSkills(),snapshotTools(run));
         if(!tool.parallelSafe() && !tool.parallelSubmission())return false;
+        if (call.name().equals("analyze_video_content") && run.task() != null
+                && run.task().specification().analysis() != null && run.task().specification().analysis().screenTextOnly()) return false;
         if(call.name().equals("read_result")){
             var e=run.execution().evidence().get(Objects.toString(call.arguments().get("result_id"),""));
             return e!=null && e.lookup()==null && e.feedback()==null;
@@ -183,10 +211,15 @@ public class ToolDispatcher {
                 public Evidence registerEvidence(MetricData d){return business.registerEvidence(policy,d);}
                 public void checkDanmakuQuery(com.tianmu.agent.core.DanmakuTypes.Query q){business.checkDanmakuQuery(policy,q);}
                 public Evidence registerDanmakuEvidence(com.tianmu.agent.core.DanmakuTypes.Dataset d){return business.registerDanmakuEvidence(policy,d);}
-                public void checkVideoQuery(long id){business.checkVideoQuery(policy,id);}
-                public void checkVideoQuery(long id,Long a,Long b){business.checkVideoQuery(policy,id,a,b);}
+                public void checkVideoQuery(long id){checkVideoQuery(id,null,null);}
+                public void checkVideoQuery(long id,Long a,Long b){business.checkVideoQuery(policy,id,a,b);checkReportTimeWindow(task);}
+                public com.tianmu.agent.core.AnalysisContract analysisContract(){return task==null?null:task.specification().analysis();}
                 public Optional<com.tianmu.agent.application.CurrentVideoWindow> currentVideoWindow(){return task==null?Optional.empty():com.tianmu.agent.application.CurrentVideoWindow.from(task.specification());}
                 public Evidence registerVideoEvidence(VideoContent.Facts f){return business.registerVideoEvidence(policy,f);}
+                public boolean permitsFeedbackVisionFallback() {
+                    return task != null && com.tianmu.agent.application.FeedbackVisionFallback.permitted(task.specification());
+                }
+                public Optional<ToolResult> screenReportBeforeVision(long videoId){return ToolDispatcher.this.screenReportBeforeVision(run,videoId,delta);}
                 public <T>T query(Function<CallControl,T> operation){return harness.toolCall(run,operation);}
                 public <T>T videoQuery(Function<CallControl,T> operation){return harness.videoToolCall(run,operation);}
                 public ToolResult prepareFeedbackMaterials(){
@@ -361,7 +394,7 @@ public class ToolDispatcher {
             var old=run.execution().evidence().snapshot().values().stream().filter(e->facts.equals(e.lookup())).findFirst();if(old.isPresent())return old.get();
             var value=new Evidence("ev_"+UUID.randomUUID(),run.id,run.owner,null,null,null,null,null,null,facts);run.execution().evidence().put(value);return value;
         }
-        private com.tianmu.agent.application.HistoricalReportReader reader(){return new com.tianmu.agent.application.HistoricalReportReader(repository,reports,feedback);}
+        private com.tianmu.agent.application.HistoricalReportReader reader(){return new com.tianmu.agent.application.HistoricalReportReader(repository,reports,feedback,preparation);}
         private com.tianmu.agent.application.HistoricalReportReader.Source reportSource(UUID id,String artifact){
             var caller=identity==null?run.owner:identity.forHistoricalRun(run.owner,id);
             return reader().source(id,artifact,caller,run.task()==null?null:run.task().specification());
@@ -376,19 +409,34 @@ public class ToolDispatcher {
         }
         public Map<String,Object> readReportOriginal(Evidence evidence,String topic,String original,int offset,int limit){
             if(evidence.lookup()==null || !evidence.lookup().operation().equals("read_report"))throw new AgentException("INVALID_EVIDENCE","Historical report reference required");
+            if(com.tianmu.agent.application.ResourceSelection.historicalQuotes(run.task()==null?null:run.task().specification()))
+                throw new AgentException("REPRESENTATIVE_ONLY","Historical quotes are delivered to the user by search_feedback");
             var source=reportSource(UUID.fromString(evidence.lookup().data().get("source_run_id").toString()),evidence.lookup().data().get("artifact_id").toString());
             if(source.evidence().feedback()==null)throw new AgentException("RESULT_NOT_FOUND","Report has no retained feedback snapshot");
             return feedback.originalText(feedback.historicalAsset(source.evidence().feedback().jobId(),source.authorized()),topic,original,offset,limit);
         }
-        public Map<String,Object> searchFeedback(Evidence evidence,String query,int offset,int limit){
-            run.checkpoint();com.tianmu.agent.core.FeedbackAnalysis.Asset asset;
-            if(evidence.feedback()!=null){checkFeedback(evidence.feedback().request());asset=feedback.asset(evidence.feedback().jobId(),run.owner,evidence.feedback().request());}
-            else if(evidence.lookup()!=null && evidence.lookup().operation().equals("read_report")){
+        public ToolResult searchFeedback(Evidence evidence,String query,int offset,int limit){
+            run.checkpoint();
+            if(evidence.lookup()!=null && evidence.lookup().operation().equals("read_report")){
+                if(!com.tianmu.agent.application.ResourceSelection.historicalQuotes(run.task()==null?null:run.task().specification()))
+                    throw new AgentException("REPRESENTATIVE_ONLY","Historical originals require an explicit quote request");
                 var source=reportSource(UUID.fromString(evidence.lookup().data().get("source_run_id").toString()),evidence.lookup().data().get("artifact_id").toString());
-                if(source.evidence().feedback()==null)throw new AgentException("INVALID_EVIDENCE","This historical report has no feedback snapshot");
-                asset=feedback.historicalAsset(source.evidence().feedback().jobId(),source.authorized());
-            }else throw new AgentException("INVALID_EVIDENCE","Search requires completed feedback or a historical feedback report");
-            return feedback.search(asset,query,offset,limit);
+                var frozenLikes = run.task().specification().conditions().get("historical_quote_likes");
+                Long exactLikes = frozenLikes instanceof Number value ? value.longValue() : null;
+                var frozenTop = run.task().specification().conditions().get("historical_quote_top_liked");
+                Integer topLiked = frozenTop instanceof Number value ? value.intValue() : null;
+                return reader().deliverQuotes(source,evidence.id(),query,exactLikes,topLiked,offset,limit,run.callControl());
+            }
+            if(evidence.feedback()==null)throw new AgentException("INVALID_EVIDENCE","Search requires completed feedback or a historical feedback report");
+            var request=evidence.feedback().request();
+            checkFeedback(request);
+            var asset=feedback.asset(evidence.feedback().jobId(),run.owner,request);
+            return new ToolResult(tool.name(),feedback.search(asset,query,offset,limit),evidence.id());
+        }
+        public boolean feedbackVisionFallbackAvailable(){
+            if(run.task()==null)return false;
+            try{return com.tianmu.agent.application.FeedbackVisionFallback.reason(run.task().specification(),run.execution().exchanges())!=null;}
+            catch(RuntimeException unavailable){return false;}
         }
         public void checkFeedback(com.tianmu.agent.core.FeedbackAnalysis.Request request){
             run.checkpoint();com.tianmu.agent.application.FeedbackTaskPolicy.require(run.task()==null?null:run.task().specification(),request);
@@ -415,16 +463,19 @@ public class ToolDispatcher {
             if(preparation==null || !tool.name().equals(com.tianmu.agent.application.FeedbackSourceEvidence.tool(source)))throw new AgentException("TOOL_CAPABILITY_DENIED","Source preparation unavailable");
             var request=com.tianmu.agent.application.FeedbackTaskPolicy.pipelineRequest(run.task().specification());checkFeedback(request);
             VideoContent.Facts video=null;
-            if(request.grounding()==com.tianmu.agent.core.FeedbackAnalysis.Grounding.VIDEO_GROUNDED){
-                var candidates=run.execution().evidence().snapshot().values().stream().filter(e->e.videoContent()!=null && (videoEvidenceId==null || e.id().equals(videoEvidenceId)))
-                        .filter(e->e.videoContent().videoId()==request.query().videoId()).toList();
-                if(candidates.size()!=1)throw new AgentException("INVALID_EVIDENCE","Read the selected video evidence before preparing sources");
-                video=candidates.get(0).videoContent();business.checkVideoQuery(run,video.videoId(),video.startMs(),video.endMs());
-            }else if(videoEvidenceId!=null)throw new AgentException("TASK_CONSTRAINT_VIOLATION","Video was not selected");
+            if(request.grounding()==com.tianmu.agent.core.FeedbackAnalysis.Grounding.VIDEO_GROUNDED) video=selectedReportVideo(request.query().videoId(),videoEvidenceId);
+            else if(videoEvidenceId!=null)throw new AgentException("TASK_CONSTRAINT_VIOLATION","Video was not selected");
             var job=preparation.request(run.id,run.owner,request,video,run.deadline(),source);
             if(preparation.ready(job.id(),source))return com.tianmu.agent.application.FeedbackSourceEvidence.bind(run,job,preparation.result(job.id(),run.owner,source,run.callControl()));
             if(!com.tianmu.agent.feedback.MemoryFeedbackJobStore.active(job.phase()))throw new AgentException("ANALYSIS_NOT_READY","Source preparation cannot proceed");
             return new ToolResult(tool.name(),Map.of("status","PENDING","operation_id",job.id().toString()),null,null,com.tianmu.agent.core.PendingOperation.bounded(job.id(),"feedback-sources",job.deadline(),run.deadline()));
+        }
+        private VideoContent.Facts selectedReportVideo(long videoId, String evidenceId) {
+            var candidates=run.execution().evidence().snapshot().values().stream()
+                    .filter(e->e.videoContent()!=null && e.videoContent().videoId()==videoId && (evidenceId==null || e.id().equals(evidenceId))).toList();
+            if(candidates.size()!=1)throw new AgentException("INVALID_EVIDENCE","Read the selected video evidence before preparing sources");
+            var video=candidates.get(0).videoContent();business.checkVideoQuery(run,video.videoId(),video.startMs(),video.endMs());
+            return video;
         }
         public ToolResult prepareFeedbackMaterials(){
             if(preparation==null || !tool.name().equals("prepare_feedback_materials"))throw new AgentException("TOOL_CAPABILITY_DENIED","Material preparation unavailable");
@@ -441,9 +492,40 @@ public class ToolDispatcher {
             var job=feedback.owned(UUID.fromString(material.lookup().data().get("job_id").toString()),run.owner);
             if(!job.runId().equals(run.id) || !job.request().equals(request))throw new AgentException("INVALID_EVIDENCE","Material task mismatch");
             VideoContent.Facts video=null;if(videoEvidenceId!=null){video=evidence(videoEvidenceId).videoContent();if(video==null)throw new AgentException("INVALID_EVIDENCE","Expected current video evidence");business.checkVideoQuery(run,video.videoId(),video.startMs(),video.endMs());}
-            job=preparation.startCompressedReport(job.id(),run.owner,video,run.callControl());
+            var fallback = videoEvidenceId == null
+                    ? com.tianmu.agent.application.FeedbackVisionFallback.reason(run.task().specification(), run.execution().exchanges())
+                    : null;
+            if (request.grounding() == com.tianmu.agent.core.FeedbackAnalysis.Grounding.VIDEO_GROUNDED
+                    && videoEvidenceId == null && fallback == null) {
+                String priorVideoFailure = failedVideoAnalysisWithoutRecovery(run.execution().exchanges(), request.query().videoId());
+                if (priorVideoFailure != null) {
+                    throw new AgentException("INVALID_VIDEO_ANALYSIS",
+                            "Video content analysis failed earlier in this run (" + priorVideoFailure + "); cannot generate video-grounded report without video evidence");
+                }
+            }
+            job=preparation.startCompressedReport(job.id(),run.owner,video,fallback,run.callControl());
             if(!com.tianmu.agent.feedback.MemoryFeedbackJobStore.active(job.phase()) && job.phase()!=com.tianmu.agent.core.FeedbackAnalysis.Phase.READY)throw new AgentException("ANALYSIS_NOT_READY","Report cannot proceed");
             return new ToolResult(tool.name(),Map.of("status","PENDING","operation_id",job.id().toString()),null,null,com.tianmu.agent.core.PendingOperation.bounded(job.id(),"representative-report",job.deadline(),run.deadline()));
+        }
+        private static String failedVideoAnalysisWithoutRecovery(List<ToolExchange> exchanges, long videoId) {
+            String lastError = null;
+            for (var exchange : exchanges) {
+                var call = exchange.call();
+                var result = exchange.result();
+                if (!"analyze_video_content".equals(call.name()) || !"analyze_video_content".equals(result.tool())) continue;
+                Object rawId = call.arguments().get("video_id");
+                long callVideoId;
+                if (rawId instanceof Number num) callVideoId = num.longValue();
+                else if (rawId instanceof String text && text.matches("\\d+")) callVideoId = Long.parseLong(text);
+                else continue;
+                if (callVideoId != videoId) continue;
+                if (!result.allEvidenceIds().isEmpty() && !result.data().containsKey("error_code")) {
+                    lastError = null;
+                } else if (result.data().get("error_code") instanceof String code && !code.isBlank()) {
+                    lastError = code;
+                }
+            }
+            return lastError;
         }
         public ToolResult createPreparedReport(String comment,String danmaku){
             if(preparation==null || !tool.name().equals("create_feedback_report") || analysisContract()==null || !analysisContract().reportRequired())throw new AgentException("TOOL_CAPABILITY_DENIED","Report was not requested");
@@ -458,11 +540,17 @@ public class ToolDispatcher {
             }
             var job=feedback.owned(jobId,run.owner);checkFeedback(job.request());
             if(!job.runId().equals(run.id))throw new AgentException("INVALID_EVIDENCE","Sources belong to another run");
-            job=preparation.startReport(jobId,run.owner,run.callControl());
+            var video=job.video();
+            if(video==null && job.request().grounding()==com.tianmu.agent.core.FeedbackAnalysis.Grounding.VIDEO_GROUNDED)
+                video=selectedReportVideo(request.query().videoId(),null);
+            job=preparation.startReport(jobId,run.owner,video,run.callControl());
             if(job.phase()==com.tianmu.agent.core.FeedbackAnalysis.Phase.READY){
-                var asset=feedback.asset(job.id(),run.owner,request);var ev=bindFeedback(run,asset);var document=feedback.reportDocument(asset);
-                var report=saveReport(ev.id(),com.tianmu.agent.feedback.FeedbackReportRenderer.render(document));
-                return document.immediateResult(tool.name(),report,ev.id());
+                var asset=feedback.asset(job.id(),run.owner,request);var ev=bindFeedback(run,asset);
+                var projection=feedback.pipelineReport(asset,run.owner,run.callControl());
+                if(projection.eligibleCount()==0)return com.tianmu.agent.feedback.FeedbackChatSummary.emptyReceipt(tool.name(),ev.id(),asset.snapshot().counts());
+                var report=saveReport(ev.id(),projection.html());
+                return com.tianmu.agent.feedback.FeedbackChatSummary.reportReceipt(tool.name(),ev.id(),report,projection,
+                        "demo-scripted-feedback".equals(asset.model()));
             }
             if(!com.tianmu.agent.feedback.MemoryFeedbackJobStore.active(job.phase()))throw new AgentException("ANALYSIS_NOT_READY","Report cannot proceed");
             return new ToolResult(tool.name(),Map.of("status","PENDING","operation_id",job.id().toString()),null,null,com.tianmu.agent.core.PendingOperation.bounded(job.id(),"feedback-report",job.deadline(),run.deadline()));
@@ -484,7 +572,11 @@ public class ToolDispatcher {
         public Evidence registerEvidence(MetricData data) { return business.registerEvidence(run, data); }
         public <T> T query(Function<CallControl, T> operation) { return harness.toolCall(run, operation); }
         public <T> T videoQuery(Function<CallControl, T> operation) { return harness.videoToolCall(run, operation); }
-        public void checkVideoQuery(long videoId) { business.checkVideoQuery(run, videoId); }
+        public boolean permitsFeedbackVisionFallback() {
+            return run.task() != null && com.tianmu.agent.application.FeedbackVisionFallback.permitted(run.task().specification());
+        }
+        public Optional<ToolResult> screenReportBeforeVision(long videoId) { return ToolDispatcher.this.screenReportBeforeVision(run,videoId,run.execution().evidence()); }
+        public void checkVideoQuery(long videoId) { checkVideoQuery(videoId,null,null); }
         public void checkCreatorDraft(long videoId, String kind) {
             run.checkpoint();
             if (!run.owner.videoIds().contains(videoId)) throw new AgentException("FORBIDDEN", "Creator draft requires ownership of this video");
@@ -492,7 +584,9 @@ public class ToolDispatcher {
                     || expected.video().videoId() != videoId || !expected.kind().equals(kind))
                 throw new com.tianmu.agent.core.AgentException("TASK_CONSTRAINT_VIOLATION", "草稿对象或类型与用户请求不一致。");
         }
-        public void checkVideoQuery(long videoId, Long startMs, Long endMs) { business.checkVideoQuery(run, videoId, startMs, endMs); }
+        public void checkVideoQuery(long videoId, Long startMs, Long endMs) {
+            business.checkVideoQuery(run,videoId,startMs,endMs);checkReportTimeWindow(run.task());
+        }
         public Optional<com.tianmu.agent.application.CurrentVideoWindow> currentVideoWindow(){return run.task()==null?Optional.empty():com.tianmu.agent.application.CurrentVideoWindow.from(run.task().specification());}
         public com.tianmu.agent.core.TranscriptContent.Context transcriptContext(){
             if(run.task()==null || !(run.task().specification().typed() instanceof com.tianmu.agent.core.TaskConditions.Transcript t))throw new AgentException("TASK_CONSTRAINT_VIOLATION","Frozen transcript task required");

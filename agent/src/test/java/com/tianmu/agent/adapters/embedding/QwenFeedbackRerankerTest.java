@@ -16,6 +16,51 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 
 class QwenFeedbackRerankerTest {
+    @Test void supportsSiliconFlowRequestAndBothUsageEnvelopesWithoutModelEcho() throws Exception {
+        var json = new ObjectMapper();
+        var request = new AtomicReference<com.fasterxml.jackson.databind.JsonNode>();
+        var response = new AtomicReference<>("""
+                {"meta":{"tokens":{"input_tokens":42}},"results":[
+                {"index":1,"relevance_score":0.9},{"index":0,"relevance_score":0.2}]}
+                """);
+        var path = "/v1/rerank";
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext(path, exchange -> {
+            try (exchange) {
+                request.set(json.readTree(exchange.getRequestBody()));
+                var content = response.get().getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, content.length);
+                exchange.getResponseBody().write(content);
+            }
+        });
+        server.start();
+        try {
+            var adapter = new QwenFeedbackReranker("http://127.0.0.1:" + server.getAddress().getPort() + path,
+                    "test", "Qwen/Qwen3-Reranker-4B", json);
+            var control = new CallControl(Instant.now().plusSeconds(10), new CancellationToken());
+            var documents = List.of("候选甲", "候选乙");
+            var result = adapter.rank("中心原话", documents, control);
+            assertEquals(List.of(1, 0), FeedbackReranker.topEvidence(2, result));
+            assertEquals(42L, result.inputTokens());
+            assertEquals("Qwen/Qwen3-Reranker-4B", request.get().path("model").asText());
+            assertFalse(request.get().path("instruction").asText().isBlank());
+            assertFalse(request.get().has("instruct"));
+            assertEquals(2, request.get().path("top_n").asInt());
+            assertEquals(json.valueToTree(documents), request.get().path("documents"));
+
+            response.set("""
+                    {"tokens":{"input_tokens":51},"results":[
+                    {"index":0,"relevance_score":0.8},{"index":1,"relevance_score":0.3}]}
+                    """);
+            assertEquals(51L, adapter.rank("中心原话", documents, control).inputTokens());
+            response.set(response.get().replace("{\"tokens\"", "{\"model\":\"unexpected\",\"tokens\""));
+            assertEquals("RERANK_PROTOCOL_ERROR", assertThrows(AgentException.class,
+                    () -> adapter.rank("中心原话", documents, control)).code());
+        } finally {
+            server.stop(0);
+        }
+    }
+
     @Test void supportsTheQwenCloudNativeTextRerankProtocol() throws Exception {
         var json=new ObjectMapper();
         var request=new AtomicReference<com.fasterxml.jackson.databind.JsonNode>();

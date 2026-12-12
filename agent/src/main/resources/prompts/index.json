@@ -1,8 +1,18 @@
 [
   {
     "id": "feedback.analysis",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "path": "feedback/analysis.md"
+  },
+  {
+    "id": "feedback.confirm-reranked",
+    "version": "1.4.0",
+    "path": "feedback/confirm-reranked.md"
+  },
+  {
+    "id": "feedback.write-report",
+    "version": "1.5.0",
+    "path": "feedback/write-report.md"
   },
   {
     "id": "common.json-output",
@@ -16,7 +26,7 @@
   },
   {
     "id": "preparation.intent",
-    "version": "2.1.0",
+    "version": "2.2.0",
     "path": "preparation/intent.md"
   },
   {
@@ -26,8 +36,18 @@
   },
   {
     "id": "preparation.understanding",
-    "version": "1.8.0",
+    "version": "1.9.0",
     "path": "preparation/understanding.md"
+  },
+  {
+    "id": "preparation.planner",
+    "version": "1.4.0",
+    "path": "preparation/planner.md"
+  },
+  {
+    "id": "preparation.video-match",
+    "version": "1.0.0",
+    "path": "preparation/video-match.md"
   },
   {
     "id": "harness.system",

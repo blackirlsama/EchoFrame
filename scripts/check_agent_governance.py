@@ -17,7 +17,7 @@ POLICIES = (
     "feedback/FeedbackBucketProperties.java",
     "feedback/FeedbackCompressionProperties.java",
     "memory/MemoryRecallPolicy.java", "memory/MemorySemanticPolicy.java", "memory/CompactionProperties.java", "memory/MemoryRuntimeProperties.java", "memory/MemoryPolicyProperties.java",
-    "feedback/FeedbackRuntimeProperties.java", "video/VideoRuntimeProperties.java", "video/content/TranscriptQueryProperties.java", "video/content/BailianAsrProperties.java",
+    "feedback/FeedbackRuntimeProperties.java", "video/VideoRuntimeProperties.java", "video/VideoSamplingPolicy.java", "video/content/TranscriptQueryProperties.java", "video/content/BailianAsrProperties.java",
     "video/VideoUnderstandingPolicy.java", "video/VideoReusePolicy.java", "adapters/storage/StorageRuntimeProperties.java", "harness/trace/TraceDeliveryProperties.java",
     "harness/hook/HookPolicy.java",
     "runtime/OperationPolicy.java",
@@ -38,8 +38,13 @@ def catalog():
               "| `agent.memory.enabled` | persistent 为 true；基础为 false | AGENT_MEMORY_ENABLED。启动生效，启用需要 MySQL；账号的读写模式和自动整理独立设置。 |",
               "| `agent.compaction.enabled` | true（仅 MySQL 生效） | AGENT_COMPACTION_ENABLED。启动生效，启用需要 MySQL；后台摘要生成需要记忆模型。 |",
               "| `agent.memory.embedding.enabled` | auto | AGENT_MEMORY_EMBEDDING_ENABLED。个人记忆开启且配置独立 endpoint、token-file、revision 后启动；缺少配置时使用关键词召回。显式 true/false 可覆盖。 |", ""]
+    lines += ["## agent.preparation 开场规划与报告工具", "", "| 属性键 | 默认值 | 消费及生效语义 |", "|---|---|---|",
+              "| `agent.preparation.mode` | ai-first | 枚举 ai-first / legacy-rules / rule-only，别名 `AGENT_PREPARATION_MODE`。PreparationPolicy → PreparationService。启动绑定，受理时冻结到快照。已有快照缺字段时按旧开场策略处理。显式 deterministic-routing 仍优先。 |",
+              "| `agent.preparation.emotion-enabled` | false | 布尔值，别名 `AGENT_PREPARATION_EMOTION_ENABLED`。启用时另开独立情绪识别调用；全规则模式仍跳过。受理新 Run 时捕获。 |",
+              "| `agent.preparation.report-rule-routing` | true | 布尔值，别名 `AGENT_PREPARATION_REPORT_RULE_ROUTING`。控制 legacy-rules 下已确认的报告和澄清是否走规则快路径。受理新 Run 时捕获。 |",
+              "| `agent.preparation.report-execution-acceleration` | true | 布尔值，别名 `AGENT_PREPARATION_REPORT_EXECUTION_ACCELERATION`。BusinessTaskExecutionPolicy 为已锁定代表材料的报告预读技能并缩小工具目录。受理时冻结；历史快照缺字段沿用其旧 reportRuleRouting 值。 |", ""]
     lines += ["## agent.context 投影顺序", "", "| 属性键 | 默认值 | 消费及生效语义 |", "|---|---|---|",
-              "| `agent.context.tail-projection-enabled` | true | ContextPolicy → ExecutionPolicyFactory、DeepSeekClient；YAML别名 `AGENT_CONTEXT_TAIL_PROJECTION_ENABLED`。启动绑定。新Run使用v3，关闭后新Run使用v1；已保存快照继续使用其原投影。保留新版快照期间使用兼容二进制回退。 |", ""]
+              "| `agent.context.tail-projection-enabled` | true | ContextPolicy → ExecutionPolicyFactory、DeepSeekClient；YAML别名 `AGENT_CONTEXT_TAIL_PROJECTION_ENABLED`。启动绑定。新Run使用v8，关闭后新Run使用v1；已保存快照继续使用其原投影。保留新版快照期间使用兼容二进制回退。 |", ""]
     lines += ["## agent.feedback.compression协议", "", "| 属性键 | 默认值 | 消费及生效语义 |", "|---|---|---|",
               "| `agent.feedback.compression.enabled` | auto | FeedbackCompressionProperties → TaskAssembler在受理时冻结feedback:compression资源标记，ToolDispatcher按任务标记选择三Tool；只影响新任务，旧任务不自动升级。显式别名FEEDBACK_COMPRESSION_ENABLED。同时启用 Embedding 和 Milvus 后自动开启。显式 true 要求两项服务，false 可关闭。 |",
               "| `agent.feedback.compression.min-similarity` | 0.90 | FeedbackCompression任务内星形聚类的余弦下限，finite且(0,1]；FEEDBACK_CLUSTER_MIN_SIMILARITY。进入材料/后台policyHash，重启生效，已封存assignment不重算。 |",
@@ -95,6 +100,8 @@ def catalog():
                   "| 属性键 | 默认值 | 消费类 |", "|---|---:|---|"]
         if relative == "video/VideoUnderstandingPolicy.java":
             lines.append("| `agent.video.understanding.parallel` | false | VideoUnderstanding：启动生效；关闭为语音辅助视觉串行模式，开启为独立音画并行实验。切换后使用独立缓存策略，不混用两种素材。需真实模型质量和耗时对照后启用；关闭后恢复原模式及其缓存。 |")
+        if relative == "video/VideoSamplingPolicy.java":
+            lines += ["完整视频时长 ≤90 秒或 ≤240 秒的初看帧数上限，单位为帧。要求 1 ≤ short-frames ≤ medium-frames ≤ 12；更长视频固定 12 帧。", "启动绑定，新运行受理时把两档值和策略版本写入前台快照。运行恢复及图注取图沿用保存的策略，缓存按版本和两档值隔离。已有快照缺字段的运行保留原抽帧方式。YAML 显式别名为 AGENT_VIDEO_INITIAL_SHORT_FRAMES、AGENT_VIDEO_INITIAL_MEDIUM_FRAMES。", ""]
         if relative == "video/VideoReusePolicy.java":
             lines.append("| `agent.video.reuse.enabled` | false | VideoAnalysisService、AnalyzeVideoContentTool：启动生效；仅CURRENT初始窗口可复用同主体、同视频版本和模型策略的完整旧片段，并处理缺失尾部；关闭恢复精确区间分析。索引仅进程内，重启丢失后正常重新分析；不共享账号、不扫描数据库JSON。 |")
         for default, name in fields:

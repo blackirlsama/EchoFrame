@@ -85,6 +85,9 @@ public final class HarnessContextBuilder {
             ObjectNode working,List<ToolCall> recordedCalls,String requiredAction,String projection) {
         boolean legacy=ExecutionPolicySnapshot.Context.LEGACY_PROJECTION.equals(projection);
         boolean dateAtTail=ExecutionPolicySnapshot.Context.usesDateTail(projection);
+        boolean compactReport = ExecutionPolicySnapshot.Context.CURRENT_PROJECTION.equals(projection)
+                && context.reportState() != null && context.task() != null && context.task().specification().reading() != null
+                && context.task().specification().reading().reportRequired();
         List<Map<String,Object>> out=new ArrayList<>();
         for(var prior:history) if(Set.of("user","assistant").contains(prior.role())) out.add(message(prior.role(),prior.text()));
         var parts=new ArrayList<ContextEnvelope.Part>();
@@ -117,9 +120,14 @@ public final class HarnessContextBuilder {
         if(previous!=null && !previous.request().equals(current))focus.put("current_focus",data(previous));
         if(context.preparation()!=null) {
             var prep=context.preparation();
-            focus.put("request_preparation",Map.of("intent",prep.intent().name(),"emotion",prep.emotion().name(),"degraded_stages",new ArrayList<>(prep.degradedStages())));
+            if (compactReport) {
+                // The confirmed conditions and native tool catalog already identify this task and its capability.
+                focus.put("request_preparation",Map.of("emotion",prep.emotion().name(),"degraded_stages",new ArrayList<>(prep.degradedStages())));
+            } else {
+                focus.put("request_preparation",Map.of("intent",prep.intent().name(),"emotion",prep.emotion().name(),"degraded_stages",new ArrayList<>(prep.degradedStages())));
+            }
             if(!prep.query().equals(current))focus.put("execution_query",prep.query());
-            if(prep.recognition()!=null && prep.recognition().primary()!=null)focus.put("recognized_capabilities",Map.of("primary",prep.recognition().primary(),"related",prep.recognition().related()));
+            if(!compactReport && prep.recognition()!=null && prep.recognition().primary()!=null)focus.put("recognized_capabilities",Map.of("primary",prep.recognition().primary(),"related",prep.recognition().related()));
         }
         if(context.task()!=null && !Set.of("conversation","unclassified").contains(context.task().specification().type()))focus.put("confirmed_conditions",data(context.task().specification()));
         if(!focus.isEmpty())parts.add(part(ContextEnvelope.Slot.FOCUS,focus));
@@ -136,7 +144,13 @@ public final class HarnessContextBuilder {
         if(!context.activeSkills().isEmpty())runtime.put("activeSkills",legacy?new ArrayList<>(context.activeSkills()):context.activeSkills().stream().sorted().toList());
         if(context.memory().truncated() || history.size()<context.memory().recent().size())runtime.put("olderHistoryAvailable",true);
         if(!history.isEmpty())runtime.put("historyBefore",history.get(0).sequence());
-        if(context.reportState()!=null)runtime.put("task_state",data(context.reportState()));
+        if (context.reportState() != null) {
+            if (compactReport) {
+                runtime.put("task_state", Map.of("feedback", context.reportState().feedback().stream()
+                        .map(receipt -> Map.of("evidenceId", receipt.evidenceId(), "totalMessages", receipt.totalMessages(),
+                                "reportStage", receipt.reportStage())).toList()));
+            } else runtime.put("task_state",data(context.reportState()));
+        }
         if(!legacy && !requiredAction.isBlank())runtime.put("required_action",requiredAction);
         if(dateAtTail) {
             runtime.put("business_date",context.businessDate().toString());

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { parse } from '@babel/parser'
 import { terminal } from '../src/agent/protocol.mjs'
+import { reportScriptHash } from '../src/agent/report-document.mjs'
 
 test('same-user credential rotation preserves a late terminal report response', async () => {
   const component = fs.readFileSync(new URL('../src/views/agent/AgentWorkspace.vue', import.meta.url), 'utf8')
@@ -22,12 +23,12 @@ test('same-user credential rotation preserves a late terminal report response', 
       complete = resolve; signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
     })
   }
-  const fixture = new Function('props', 'runMonitor', 'activeTurn', 'terminal', 'restoreTicket', 'reportControllers', 'getAgentReport',
+  const fixture = new Function('props', 'runMonitor', 'activeTurn', 'terminal', 'restoreTicket', 'reportControllers', 'getAgentReport', 'reportScriptHash',
     `${declaration('stopMonitoring')}\n${declaration('loadReport')}\nreturn {loadReport,rotate:(${source.slice(watcher.start, watcher.end)})}`)(
-    { managed: true }, { stop() { stopped++ }, start() { assert.fail('terminal task must not restart') } }, { value: turn }, terminal, restore, reports, fetchReport)
+    { managed: true }, { stop() { stopped++ }, start() { assert.fail('terminal task must not restart') } }, { value: turn }, terminal, restore, reports, fetchReport, reportScriptHash)
   const pending = fixture.loadReport(turn)
   fixture.rotate('new-token', 'old-token')
   assert.equal(stopped, 1); assert.equal(reportSignal.aborted, false); assert.equal(restore.signal.aborted, false)
-  complete('<html>已完成的报告</html>'); await pending
+  complete({html: '<html>已完成的报告</html>', policy: null}); await pending
   assert.equal(turn.reportHtml, '<html>已完成的报告</html>'); assert.equal(turn.reportLoading, false); assert.equal(reports.size, 0)
 })

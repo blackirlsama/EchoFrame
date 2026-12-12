@@ -149,6 +149,8 @@ def _classify(summary, delivery):
         return "delivery_violation"
     status = summary.get("final_status")
     if status == "SUCCEEDED":
+        if delivery["passed"] and delivery.get("text_only_no_feedback"):
+            return "success_no_feedback"
         return "success_delivered" if delivery["passed"] else "success_delivery_failed"
     if status == "FAILED":
         return "failed"

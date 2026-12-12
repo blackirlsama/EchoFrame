@@ -1,6 +1,7 @@
 package com.tianmu.agent.feedback;
 
 import com.tianmu.agent.core.AgentTypes.Answer;
+import com.tianmu.agent.core.FeedbackAnalysis.Counts;
 import com.tianmu.agent.core.FeedbackAnalysis.Source;
 import com.tianmu.agent.core.FeedbackAnalysis.Topic;
 import java.util.*;
@@ -11,6 +12,9 @@ import java.util.stream.Stream;
  * cannot identify a problem. Prefer explicit viewer feedback over an unrelated popular topic. */
 public final class FeedbackChatSummary {
     private FeedbackChatSummary() {}
+    private static final String EMPTY_FOLLOW_UP = "你可以换一个时间段再试；如果想直接让我看看视频画面本身找改进点，也可以直接告诉我。";
+    public static final String NO_TOPICS = "本次未能成功归纳出重点话题，暂未生成报告，请稍后重试。";
+    private static final Set<String> REPORT_TOOLS = Set.of("generate_feedback_report", "create_feedback_report");
     private static final long NEARBY_MS = 15_000;
     private static final Pattern FEEDBACK = Pattern.compile("没[听看]清|[听看]不[懂清]|不明白|看不见|太[快慢小大]|没声音|建议|希望|分不清|为什么|怎么|什么|吗[呀呢啊？?]?$|[?？]");
     private static final Pattern ISSUE_TOPIC = Pattern.compile("看不清|听不清|不清晰|过快|过慢|争议|分歧|纠正|改进|困惑|故障");
@@ -25,7 +29,54 @@ public final class FeedbackChatSummary {
         }
     }
 
+    public static Map<String,Object> emptyCounts(Counts raw) {
+        return Map.of("eligible", 0, "raw", raw.total(), "author", raw.authorComments() + raw.authorDanmaku(),
+                "audience_comments", raw.comments() - raw.authorComments(), "audience_danmaku", raw.danmaku() - raw.authorDanmaku());
+    }
+
+    public static Optional<String> emptyMessage(Map<?,?> summary) {
+        if (!(summary.get("eligible") instanceof Number eligible) || eligible.longValue() != 0
+                || !(summary.get("raw") instanceof Number raw) || !(summary.get("author") instanceof Number author)
+                || !(summary.get("audience_comments") instanceof Number comment) || !(summary.get("audience_danmaku") instanceof Number danmaku))
+            return Optional.empty();
+        long total = raw.longValue(), own = author.longValue(), comments = comment.longValue(), danmakus = danmaku.longValue();
+        if (total < 0 || own < 0 || own > total || comments < 0 || comments > total - own
+                || danmakus < 0 || total - own - comments != danmakus) return Optional.empty();
+        String message;
+        if (total == 0) message = "这段时间没有新增评论或弹幕，暂未生成观众反馈报告。";
+        else if (total == own) message = "这段时间查到 " + total + " 条记录，但全部是创作者本人发言，暂无其他观众的评论或弹幕，因此暂未生成观众反馈报告。";
+        else message = "这段时间查到观众评论 " + comments + " 条、弹幕 " + danmakus
+                + " 条。这些留言都是纯表情、纯艾特、灌水词、空白或过短互动，暂无可提炼观点的实质内容，因此暂未生成观众反馈报告。";
+        return Optional.of(message + EMPTY_FOLLOW_UP);
+    }
+
+    public static com.tianmu.agent.core.AgentTypes.ToolResult emptyReceipt(String tool, String evidenceId, Counts counts) {
+        var summary = emptyCounts(counts);
+        return new com.tianmu.agent.core.AgentTypes.ToolResult(tool, Map.of(
+                "status","NO_FEEDBACK","evidence_id",evidenceId,"summary",summary,
+                "chat_summary",emptyMessage(summary).orElseThrow()), evidenceId);
+    }
+
+    public static com.tianmu.agent.core.AgentTypes.ToolResult reportReceipt(String tool,String evidenceId,
+            com.tianmu.agent.core.DanmakuTypes.ReportRef artifact,FeedbackReportJson report,boolean demo){
+        return new com.tianmu.agent.core.AgentTypes.ToolResult(tool,Map.of("status","READY","evidence_id",evidenceId,
+                "artifact_id",artifact.artifactId(),"url",artifact.url(),"chat_summary",report.summary(),"demo",demo),evidenceId);
+    }
+
+    public static boolean isEmptyReceipt(com.tianmu.agent.core.AgentTypes.ToolResult result) {
+        var data = result.data();
+        String id = result.evidenceId();
+        if (!"NO_FEEDBACK".equals(data.get("status")) || id == null || !id.equals(data.get("evidence_id"))
+                || data.containsKey("url") || data.containsKey("json_url") || data.containsKey("artifact_id")) return false;
+        if (!(data.get("summary") instanceof Map<?, ?> summary)
+                || emptyMessage(summary).filter(text -> text.equals(data.get("chat_summary"))).isEmpty()) return false;
+        return REPORT_TOOLS.contains(result.tool()) || "analyze_video_content".equals(result.tool())
+                || "prepare_feedback_materials".equals(result.tool()) && id.equals(data.get("materials_id"));
+    }
+
     public static Answer answer(String tool, Map<String,Object> receipt, String evidenceId) {
+        if ("NO_FEEDBACK".equals(receipt.get("status"))) return new Answer(
+                emptyMessage((Map<?, ?>) receipt.get("summary")).orElseThrow(), List.of(evidenceId));
         String label = tool.equals("generate_feedback_report") ? "查看反馈报告" : "查看 HTML 报告";
         String prefix = Boolean.TRUE.equals(receipt.get("demo")) ? "【模拟数据】" : "";
         String text = prefix + receipt.getOrDefault("chat_summary", "反馈报告已生成并保存。")
@@ -41,9 +92,21 @@ public final class FeedbackChatSummary {
 
     public static String fromReport(FeedbackReportJson report) {
         var findings = Stream.concat(report.topics().stream(), report.otherTopics().stream())
+                .filter(topic -> !topic.interactionNoise())
                 .map(t -> new Finding(t.title(), t.recommendation(), t.representatives().stream()
                         .map(r -> new Quote(r.text(), r.source(), r.playbackMs())).toList()));
-        return summarize(findings, report.summary());
+        String summary = summarize(findings, report.summary());
+        String disclosure = visionFallbackDisclosure(report);
+        return disclosure.isEmpty() ? summary : disclosure + "\n\n" + summary;
+    }
+
+    static String visionFallbackDisclosure(FeedbackReportJson report) {
+        if (Objects.toString(report.scope().get("video_fallback_reason"), "").isBlank()) return "";
+        var sources = report.scope().get("sources");
+        String used = "评论与弹幕";
+        if (List.of("COMMENT").equals(sources)) used = "评论";
+        if (List.of("DANMAKU").equals(sources)) used = "弹幕";
+        return "因外部看图服务内容审核拦截或暂不可用，本次未读取视频画面，报告仅基于" + used + "生成。";
     }
 
     private static String summarize(Stream<Finding> findings, String empty) {

@@ -14,4 +14,4 @@ CLASSIFY：阅读当前批次的全部表达及回复语境，归纳真实问题
 
 为作者写自然、明确的中文，不提内部批次、ID或数据结构。title 最多100字符，observation 最多2400字符，recommendation 最多1200字符；信息不足时明确表达限制，不硬凑建议。
 
-写当前批次的独立观察，不复述或改写历史观点；代码在交付时保留所有已接受批次记录及原话引用。按 target_lengths 尽量将 observation 控制在800字符内、recommendation 控制在400字符内，text_limits 是绝不可超过的字段上限。若 correction.issue 为 TEXT_LIMIT_EXCEEDED，上一份主题文本超过了上限；在保留主要意见与分歧的前提下精炼摘要，返回完整 topics 与 assignments，不能通过删掉输入 ID 缩短结果。
+写当前批次的独立观察，不复述或改写历史观点；代码在交付时保留所有已接受批次记录及原话引用。按 target_lengths 尽量将 observation 控制在800字符内、recommendation 控制在400字符内，text_limits 是绝不可超过的字段上限。若 correction.issue 为 TEXT_LIMIT_EXCEEDED，上一份主题文本超过了上限；在保留主要意见与分歧的前提下精炼摘要，返回完整 topics 与 assignments，不能通过删掉输入 ID 缩短结果。若 correction.issue 为 TOPIC_LIMIT_EXCEEDED，上一轮本批实际分配的主题数量超过了 10 个上限；请合并零散或相近主题，确保本批 assignments 实际使用的有效主题总数不超过 10 个，未在本批使用的 known_topics 不要输出到 topics 中，且本批全部输入 ID 必须恰好出现一次、不重不漏。

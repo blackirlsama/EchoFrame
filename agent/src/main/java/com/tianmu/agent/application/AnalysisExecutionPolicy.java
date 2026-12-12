@@ -54,6 +54,10 @@ public final class AnalysisExecutionPolicy {
                 ? Math.max(configured, Math.min(32, modelCalls - 1)) : configured;
     }
     public static void requireComplete(Specification spec, List<Evidence> evidence) {
+        requireComplete(spec,evidence,List.of(),Set.of());
+    }
+    public static void requireComplete(Specification spec, List<Evidence> evidence,
+                                       List<ToolExchange> exchanges, Set<String> registeredArtifacts) {
         if(spec.typed() instanceof TaskConditions.Transcript frozen) {
             if(evidence.size()!=1 || evidence.get(0).transcript()==null || !evidence.get(0).transcript().context().equals(frozen.context()))
                 throw new AgentException("INVALID_EVIDENCE","Transcript answer requires one matching audio result");
@@ -61,11 +65,22 @@ public final class AnalysisExecutionPolicy {
         if (spec.analysis() == null) { EvidencePresentation.requireKind(spec, evidence); return; }
         var required = spec.analysis();
         var covered = EnumSet.noneOf(AnalysisContract.Source.class);
+        boolean videoFallback = false;
         for (Evidence item : evidence) {
             if(item.feedback()!=null){
                 FeedbackTaskPolicy.require(spec,item.feedback().request());
                 item.feedback().request().sources().forEach(s->covered.add(AnalysisContract.Source.valueOf(s.name())));
-                if(item.feedback().request().grounding()==FeedbackAnalysis.Grounding.VIDEO_GROUNDED)covered.add(VIDEO);
+                var fallback = item.feedback().videoFallbackReason();
+                if (fallback != null) {
+                    boolean reportReady = registeredArtifacts.contains(item.id()) && exchanges.stream().anyMatch(exchange ->
+                            "generate_feedback_report".equals(exchange.call().name())
+                            && "generate_feedback_report".equals(exchange.result().tool())
+                            && "READY".equals(exchange.result().data().get("status"))
+                            && item.id().equals(exchange.result().evidenceId()) && exchange.result().data().containsKey("url"));
+                    if (!reportReady || fallback != FeedbackVisionFallback.reason(spec,exchanges))
+                        throw new AgentException("INVALID_EVIDENCE","Vision fallback requires a matching host receipt and a saved report");
+                    videoFallback = true;
+                } else if (item.feedback().request().grounding() == FeedbackAnalysis.Grounding.VIDEO_GROUNDED) covered.add(VIDEO);
             }
             if (item.videoContent() != null || item.transcript()!=null) covered.add(VIDEO);
             if (item.comments() != null) covered.add(COMMENT);
@@ -78,7 +93,10 @@ public final class AnalysisExecutionPolicy {
         if (!required.sources().containsAll(covered)) throw new AgentException("TASK_CONSTRAINT_VIOLATION", "Answer cites an unselected source");
         if(permits("analyze_feedback",spec) && spec.analysis()!=null && evidence.stream().noneMatch(e->e.feedback()!=null))
             throw new AgentException("INVALID_EVIDENCE","Feedback analysis requires a completed background analysis asset");
-        if (!covered.containsAll(required.sources())) throw new AgentException("INVALID_EVIDENCE", "Answer lacks a selected analysis source");
+        var missing = EnumSet.copyOf(required.sources());
+        missing.removeAll(covered);
+        if (videoFallback) missing.remove(VIDEO);
+        if (!missing.isEmpty()) throw new AgentException("INVALID_EVIDENCE", "Answer lacks a selected analysis source");
     }
     /** Replay host-recorded exchanges so continuation recovery preserves read coverage without a second progress store. */
     public static void requireTopicsRead(Specification spec, List<Evidence> evidence, List<ToolExchange> exchanges) {
@@ -91,8 +109,18 @@ public final class AnalysisExecutionPolicy {
             if (item.feedback().counts().total() == 0) continue;
             int next = 0;
             boolean complete = false;
+            boolean readTargetedOriginals = false;
             for (ToolExchange exchange : exchanges) {
                 var call = exchange.call(); var result = exchange.result();
+                if (item.id().equals(result.evidenceId()) && item.id().equals(call.arguments().get("result_id"))
+                        && !result.data().containsKey("error_code")) {
+                    if ("search_feedback".equals(call.name()) && "search_feedback".equals(result.tool())) {
+                        readTargetedOriginals = true;
+                    } else if ("read_result".equals(call.name()) && "read_result".equals(result.tool())
+                            && "originals".equals(call.arguments().get("section"))) {
+                        readTargetedOriginals = true;
+                    }
+                }
                 if (!"read_result".equals(call.name()) || !"read_result".equals(result.tool())
                         || !item.id().equals(call.arguments().get("result_id")) || !item.id().equals(result.evidenceId())
                         || !"topics".equals(call.arguments().get("section"))) continue;
@@ -103,6 +131,10 @@ public final class AnalysisExecutionPolicy {
                         || end.longValue() != (long) next + topics.size()) continue;
                 next = end.intValue();
                 if (Boolean.TRUE.equals(result.data().get("complete"))) { complete = true; break; }
+            }
+            if (!complete && com.tianmu.agent.feedback.FeedbackCompression.quickChatVersion(item.feedback().request().rulesVersion())
+                    && readTargetedOriginals) {
+                complete = true;
             }
             if (!complete) throw new AgentException("INVALID_EVIDENCE", "Read all top-level feedback topics with read_result section=topics, starting at offset 0 and following next_offset, before answering");
         }

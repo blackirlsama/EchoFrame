@@ -15,7 +15,11 @@ public final class RunPolicies {
     }
     public static PreparationPolicy preparation(RunState run,PreparationPolicy current) {
         var s=run.executionPolicy();if(s==null)return current;s.verify();var t=s.timeouts();
-        return new PreparationPolicy(Duration.ofMillis(t.faqMillis()),Duration.ofMillis(t.understandingMillis()),Duration.ofMillis(t.emotionMillis()),Duration.ofMillis(t.intentMillis()),t.deterministicRouting(),t.emotionEnabled());
+        var mode = t.preparationMode() == null ? PreparationPolicy.Mode.LEGACY_RULES
+                : PreparationPolicy.Mode.valueOf(t.preparationMode());
+        return new PreparationPolicy(Duration.ofMillis(t.faqMillis()), Duration.ofMillis(t.understandingMillis()),
+                Duration.ofMillis(t.emotionMillis()), Duration.ofMillis(t.intentMillis()), t.deterministicRouting(),
+                t.emotionEnabled(), Boolean.TRUE.equals(t.reportRuleRouting()), mode, t.reportAccelerationEnabled());
     }
     public static ContextPolicy context(ExecutionPolicySnapshot.Context c) {
         return new ContextPolicy(c.maxInputBytes(),c.maxHistoryBytes(),c.recentMessages(),c.recentBytes());

@@ -5,16 +5,25 @@ import com.tianmu.agent.core.*;
 import com.tianmu.agent.core.AgentTypes.AccessScope;
 import com.tianmu.agent.core.FeedbackAnalysis.*;
 import com.tianmu.agent.runtime.control.CallControl;
-import java.text.Normalizer;
 import java.util.*;
 
 /** Pure task-member clustering and representative selection. Full membership never enters model projection. */
 public final class FeedbackCompression {
     private static final int MAX_STATS_KEYS=10000; // Keeps each sealed aggregation below the object-store limit.
+    private static final int HIGH_LIKE_CANDIDATES = 2;
+    private static final int INDEPENDENT_COMMENTS = 5;
+    private static final int MIN_LONG_COMMENT_CHARS = 30;
+    private static final int MAX_VECTOR_ENTRIES = 2000;
+    static final String INDEPENDENT_GROUP = "U";
+    private static final Comparator<Unit> BY_LIKES = Comparator
+            .comparing(Unit::likeCount, Comparator.nullsLast(Comparator.reverseOrder()))
+            .thenComparing(Unit::id);
     public static final String VERSION="feedback-representatives-v1";
     public static final String FIVE_VERSION=FeedbackAnalysis.FIVE_BUCKET_VERSION;
     public static final String RERANK_VERSION="feedback-five-rerank-v1";
+    public static final String QUICK_CHAT_VERSION="feedback-quick-v1";
     public static boolean representativeVersion(String version){return VERSION.equals(version) || FIVE_VERSION.equals(version) || RERANK_VERSION.equals(version);}
+    public static boolean quickChatVersion(String version){return QUICK_CHAT_VERSION.equals(version);}
     public record Excluded(String id,String reason) {}
     public record SourceStats(Map<String,Long> daily,Map<Long,Long> playback,long playbackMissing) {
         public SourceStats {daily=Map.copyOf(daily);playback=Map.copyOf(playback);}
@@ -25,9 +34,19 @@ public final class FeedbackCompression {
     }
     public record Excerpt(String memberId,String field,String snapshotHash,String valueHash,int startCodePoint,int endCodePoint,int originalCodePoints) {}
     public record Representative(String id,Source source,String text,String context,Long playbackMs,
-                                 Long likes,long exactMessages,boolean excerpt,Excerpt textProvenance,Excerpt contextProvenance,List<FeedbackModels.Reply> replies) {
-        public Representative(String id,Source source,String text,String context,Long playbackMs,Long likes,long exactMessages,boolean excerpt,Excerpt textProvenance,Excerpt contextProvenance){this(id,source,text,context,playbackMs,likes,exactMessages,excerpt,textProvenance,contextProvenance,List.of());}
-        public Representative {replies=replies==null?List.of():List.copyOf(replies);}
+                                 Long likes,long exactMessages,boolean excerpt,Excerpt textProvenance,Excerpt contextProvenance,
+                                 List<FeedbackModels.Reply> replies,java.time.Instant createdAt,String authorNickname,boolean reply) {
+        public Representative(String id,Source source,String text,String context,Long playbackMs,Long likes,long exactMessages,boolean excerpt,
+                              Excerpt textProvenance,Excerpt contextProvenance,List<FeedbackModels.Reply> replies,java.time.Instant createdAt){
+            this(id,source,text,context,playbackMs,likes,exactMessages,excerpt,textProvenance,contextProvenance,replies,createdAt,"",false);
+        }
+        public Representative(String id,Source source,String text,String context,Long playbackMs,Long likes,long exactMessages,boolean excerpt,Excerpt textProvenance,Excerpt contextProvenance){this(id,source,text,context,playbackMs,likes,exactMessages,excerpt,textProvenance,contextProvenance,List.of(),null);}
+        public Representative(String id,Source source,String text,String context,Long playbackMs,Long likes,long exactMessages,boolean excerpt,Excerpt textProvenance,Excerpt contextProvenance,List<FeedbackModels.Reply> replies){this(id,source,text,context,playbackMs,likes,exactMessages,excerpt,textProvenance,contextProvenance,replies,null);}
+        public Representative {
+            replies=replies==null?List.of():List.copyOf(replies);
+            authorNickname=source==Source.COMMENT?Objects.toString(authorNickname,"").strip():"";
+            reply=source==Source.COMMENT && (reply || context!=null && !context.isBlank());
+        }
     }
     public record Cluster(String id,List<String> members,List<Representative> representatives) {
         public Cluster {members=List.copyOf(members);representatives=List.copyOf(representatives);}
@@ -36,8 +55,9 @@ public final class FeedbackCompression {
     public record Candidate(Representative representative,List<String> originalIds) {
         public Candidate {originalIds=List.copyOf(originalIds);}
     }
-    public record RerankBucket(String id,Representative anchor,List<Candidate> candidates) {
-        public RerankBucket {candidates=List.copyOf(candidates);}
+    public record RerankBucket(String id,Candidate center,List<Candidate> candidates,Set<String> highLikeIds) {
+        public RerankBucket {candidates=List.copyOf(candidates);highLikeIds=Set.copyOf(highLikeIds);}
+        public Representative anchor(){return center.representative();}
         public List<Candidate> evidence(FeedbackReranker.Result ranking){
             return FeedbackReranker.topEvidence(candidates.size(),ranking).stream().map(candidates::get).toList();
         }
@@ -47,13 +67,32 @@ public final class FeedbackCompression {
     }
     public record Material(String version,FeedbackCompressionProperties policy,String protocolRevision,Blob manifest,Counts rawCounts,
                            Counts eligibleCounts,List<Excluded> excluded,int exactExpressions,List<Cluster> clusters,
-                           List<FeedbackModels.Input> inputs,int representativeCount,int modelBytes,List<String> unclassified,List<Representative> unclassifiedExamples,BucketMetric bucketMetric,SourceStats stats) {
-        public Material {excluded=List.copyOf(excluded);clusters=List.copyOf(clusters);inputs=List.copyOf(inputs);unclassified=unclassified==null?List.of():List.copyOf(unclassified);unclassifiedExamples=unclassifiedExamples==null?List.of():List.copyOf(unclassifiedExamples);}
-        public Material withoutStats(){return new Material(version,policy,protocolRevision,manifest,rawCounts,eligibleCounts,excluded,exactExpressions,clusters,inputs,representativeCount,modelBytes,unclassified,unclassifiedExamples,bucketMetric,null);}
-        public Map<String,Object> summary(){var values=new LinkedHashMap<String,Object>();values.put("raw",rawCounts.total());values.put("excluded",excluded.size());values.put("eligible",eligibleCounts.total());values.put("exact",exactExpressions);values.put("clusters",clusters.size());values.put("representatives",representativeCount);values.put("model_bytes",modelBytes);values.put("method",version);values.put("policy",protocolRevision);values.put("unclassified",unclassified.size());values.put("route",bucketMetric!=null && "DIRECT".equals(bucketMetric.mode())?"DIRECT_LLM":"VECTOR_RERANK");if(bucketMetric!=null)values.put("bucket_metric",Map.of("mode",bucketMetric.mode(),"fallback",bucketMetric.fallback(),"threshold",bucketMetric.threshold(),"expressions",bucketMetric.expressions(),"transform_version",bucketMetric.transformVersion()));return Collections.unmodifiableMap(values);}
+                           List<FeedbackModels.Input> inputs,int representativeCount,int modelBytes,List<String> unclassified,List<Representative> unclassifiedExamples,BucketMetric bucketMetric,SourceStats stats,List<FeedbackReportJson.Keyword> keywords) {
+        public Material(String version,FeedbackCompressionProperties policy,String protocolRevision,Blob manifest,Counts rawCounts,
+                        Counts eligibleCounts,List<Excluded> excluded,int exactExpressions,List<Cluster> clusters,List<FeedbackModels.Input> inputs,
+                        int representativeCount,int modelBytes,List<String> unclassified,List<Representative> unclassifiedExamples,BucketMetric bucketMetric,SourceStats stats){
+            this(version,policy,protocolRevision,manifest,rawCounts,eligibleCounts,excluded,exactExpressions,clusters,inputs,
+                    representativeCount,modelBytes,unclassified,unclassifiedExamples,bucketMetric,stats,List.of());
+        }
+        public Material {excluded=List.copyOf(excluded);clusters=List.copyOf(clusters);inputs=List.copyOf(inputs);unclassified=unclassified==null?List.of():List.copyOf(unclassified);unclassifiedExamples=unclassifiedExamples==null?List.of():List.copyOf(unclassifiedExamples);keywords=keywords==null?List.of():List.copyOf(keywords);}
+        public Material withoutStats(){return new Material(version,policy,protocolRevision,manifest,rawCounts,eligibleCounts,excluded,exactExpressions,clusters,inputs,representativeCount,modelBytes,unclassified,unclassifiedExamples,bucketMetric,null,keywords);}
+        Material withKeywords(List<FeedbackReportJson.Keyword> values){
+            return new Material(version,policy,protocolRevision,manifest,rawCounts,eligibleCounts,excluded,exactExpressions,clusters,
+                    inputs,representativeCount,modelBytes,unclassified,unclassifiedExamples,bucketMetric,stats,values);
+        }
+        int clusterCount(){return (int)clusters.stream().filter(cluster -> !INDEPENDENT_GROUP.equals(cluster.id())).count();}
+        String route(){return bucketMetric!=null && "DIRECT".equals(bucketMetric.mode())?"DIRECT_LLM":"VECTOR_RERANK";}
+        long noiseCount(){return excluded.stream().filter(row -> !"AUTHOR_CONTEXT".equals(row.reason())).count();}
+        public Map<String,Object> screeningLedger(){
+            return Map.of("raw_records",rawCounts.total(),"noise_records",noiseCount(),"route",route(),
+                    "model_input_records",inputs.stream().mapToLong(input->FeedbackRerankConfirmation.modelRecordCount(input.groups())).sum(),
+                    "model_input_evidence_bytes",modelBytes);
+        }
+        public Map<String,Object> summary(){var values=new LinkedHashMap<String,Object>();values.put("raw",rawCounts.total());values.put("excluded",excluded.size());values.put("eligible",eligibleCounts.total());values.put("exact",exactExpressions);values.put("clusters",clusterCount());values.put("representatives",representativeCount);values.put("model_bytes",modelBytes);values.put("method",version);values.put("policy",protocolRevision);values.put("unclassified",unclassified.size());values.put("route",route());if(bucketMetric!=null)values.put("bucket_metric",Map.of("mode",bucketMetric.mode(),"fallback",bucketMetric.fallback(),"threshold",bucketMetric.threshold(),"expressions",bucketMetric.expressions(),"transform_version",bucketMetric.transformVersion()));return Collections.unmodifiableMap(values);}
     }
     private record Exact(Source source,String text,String context,boolean author,Long bucket) {}
     private record Expression(Unit exemplar,List<Unit> members) {}
+    private record Screening(List<Expression> admitted,List<Expression> skipped,Comparator<Unit> interaction) {}
     private final FeedbackEmbedding embedding;private final FeedbackVectorIndex vectors;
     private final FeedbackCompressionProperties policy;private final ObjectMapper json;
     private FeedbackBucketProperties buckets=new FeedbackBucketProperties(5,.65,2,50,64);
@@ -66,14 +105,14 @@ public final class FeedbackCompression {
     }
     public FeedbackCompression(FeedbackEmbedding embedding,FeedbackVectorIndex vectors,FeedbackCompressionProperties policy,ObjectMapper json){
         this.embedding=embedding;this.vectors=vectors;this.policy=policy;this.json=json;
-        if(policy.enabled() && (embedding==null || vectors==null))throw new IllegalArgumentException("Compression requires Embedding and vector storage");
+        if(policy.enabled() && embedding==null)throw new IllegalArgumentException("Compression requires embedding");
         if(embedding!=null && vectors!=null && embedding.dimension()!=vectors.dimension())throw new IllegalArgumentException("Compression vector dimension mismatch");
     }
     public FeedbackCompressionProperties policy(){return policy;}
     public String revision(){return FeedbackObjects.sha((policy.revision()+"|"+(embedding==null?"none":embedding.version()+":"+embedding.dimension())+"|representatives-text-v1|cosine-normalized-star-v1|substantive-feedback-v3").getBytes(java.nio.charset.StandardCharsets.UTF_8));}
     public String fiveRevision(){return FeedbackObjects.sha((revision()+"|"+buckets.revision()+"|five-buckets-expression-equal-supported-contextguard-candidates-eight-v7").getBytes(java.nio.charset.StandardCharsets.UTF_8));}
     public String materialRevision(String version){
-        if(RERANK_VERSION.equals(version))return FeedbackObjects.sha((fiveRevision()+"|"+rerankProviderRevision+"|root-only-top5-replies5-v5"+(tiered!=null && tiered.enabled()?"|tiered-v1|"+tiered.directInputBytes():"")).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        if(RERANK_VERSION.equals(version))return FeedbackObjects.sha((fiveRevision()+"|"+rerankProviderRevision+"|four-lane-vector-screen-v2"+(tiered!=null && tiered.enabled()?"|tiered-v1|"+tiered.directInputBytes():"")).getBytes(java.nio.charset.StandardCharsets.UTF_8));
         return FIVE_VERSION.equals(version)?fiveRevision():revision();
     }
     public SourceMaterial prepare(Source source,List<Unit> rows,CallControl control){
@@ -82,25 +121,17 @@ public final class FeedbackCompression {
             if(!statsOverflow){if(u.createdAt()!=null)daily.merge(u.createdAt().atZone(DanmakuTypes.ZONE).toLocalDate().toString(),1L,Long::sum);
                 if(source==Source.DANMAKU){if(u.playbackMs()==null)missing++;else playback.merge(u.playbackMs(),1L,Long::sum);}
                 if(daily.size()+playback.size()>MAX_STATS_KEYS){statsOverflow=true;daily.clear();playback.clear();}}
-            String clean=Normalizer.normalize(u.text(),Normalizer.Form.NFKC).replaceAll("[\\p{Z}\\s]+"," ").strip();
-            long effective=clean.codePoints().filter(Character::isLetterOrDigit).count();
-            String substantive=clean.replaceAll("\\[[^\\[\\]\\s]{1,30}\\]","").strip();
-            boolean mentionOnly=clean.matches("^(?:@[^@\\s]+\\s*)+$");
-            boolean emojiOnly=!clean.isEmpty() && substantive.codePoints().noneMatch(Character::isLetterOrDigit);
-            String reason=clean.isEmpty()?"EMPTY":mentionOnly?"MENTION_ONLY":emojiOnly?"EMOJI_ONLY":
-                    FeedbackTextQuality.lowInformation(substantive)?"LOW_INFORMATION":
-                    effective<policy.minEffectiveChars()?"SHORT_TEXT":null;
-            // Author remarks remain source records but do not become audience representatives or statistics.
-            if(u.author())reason="AUTHOR_CONTEXT";
+            String clean=FeedbackTextQuality.normalized(u.text());
+            String reason=FeedbackTextQuality.exclusion(clean,u.author(),policy.minEffectiveChars());
             if(reason!=null){excluded.add(new Excluded(u.id(),reason));continue;}
-            accepted.add(new Unit(u.id(),u.source(),u.originalId(),clean,u.replyContext(),false,u.playbackMs(),u.userId(),u.createdAt(),u.likeCount()));
+            accepted.add(new Unit(u.id(),u.source(),u.originalId(),clean,u.replyContext(),false,u.playbackMs(),u.userId(),u.createdAt(),u.likeCount(),u.authorNickname(),u.reply()));
         }
         return new SourceMaterial(source,accepted,excluded,statsOverflow?null:new SourceStats(daily,playback,missing));
     }
     public Material compress(UUID job,AccessScope owner,Request request,Blob manifest,Counts raw,List<SourceMaterial> partitions,
                              CallControl control,Runnable reserveEmbedding){
         if(RERANK_VERSION.equals(request.rulesVersion()))throw new IllegalArgumentException("Use planRerank for reranked materials");
-        return compress(owner,request,manifest,raw,partitions,control,reserveEmbedding,null);
+        return compress(owner,request,manifest,raw,partitions,control,reserveEmbedding,null,Map.of());
     }
     /** Returns null when the complete evidence payload exceeds the direct-reading budget. */
     Material directMaterial(Blob manifest, Counts raw, List<SourceMaterial> parts, CallControl control) {
@@ -151,14 +182,20 @@ public final class FeedbackCompression {
 
     public RerankPlan planRerank(AccessScope owner,Request request,Blob manifest,Counts raw,List<SourceMaterial> partitions,
                                 CallControl control,Runnable reserveEmbedding){
+        var activity=new HashMap<String,FeedbackDiscussionMaterials.Activity>();
+        for(var part:partitions)for(var row:part.eligible())FeedbackDiscussionMaterials.countActivity(row,activity,json);
+        return planRerank(owner,request,manifest,raw,partitions,control,reserveEmbedding,activity);
+    }
+    RerankPlan planRerank(AccessScope owner,Request request,Blob manifest,Counts raw,List<SourceMaterial> partitions,
+                         CallControl control,Runnable reserveEmbedding,Map<String,FeedbackDiscussionMaterials.Activity> activity){
         if(!FIVE_VERSION.equals(request.rulesVersion()) && !RERANK_VERSION.equals(request.rulesVersion()))throw new IllegalArgumentException("Expected five-bucket inputs");
         var plan=new ArrayList<RerankBucket>();
-        var material=compress(owner,request,manifest,raw,partitions,control,reserveEmbedding,plan);
+        var material=compress(owner,request,manifest,raw,partitions,control,reserveEmbedding,plan,activity);
         return new RerankPlan(material,plan);
     }
     private Material compress(AccessScope owner,Request request,Blob manifest,Counts raw,List<SourceMaterial> partitions,
-                              CallControl control,Runnable reserveEmbedding,List<RerankBucket> rerank){
-        if(embedding==null || vectors==null)throw new AgentException("VECTOR_REQUIRED","Representative reports require the vector pipeline");
+                              CallControl control,Runnable reserveEmbedding,List<RerankBucket> rerank,Map<String,FeedbackDiscussionMaterials.Activity> activity){
+        if(embedding==null)throw new AgentException("VECTOR_REQUIRED","Representative reports require the vector pipeline");
         var rows=new ArrayList<Unit>();var excluded=new ArrayList<Excluded>();var sourceSet=EnumSet.noneOf(Source.class);
         for(var p:partitions){if(!sourceSet.add(p.source()) || !request.sources().contains(p.source()))throw new AgentException("INVALID_EVIDENCE","Invalid material partitions");rows.addAll(p.eligible());excluded.addAll(p.excluded());}
         if(!sourceSet.equals(request.sources()) || rows.size()+excluded.size()!=raw.total())throw new AgentException("INVALID_EVIDENCE","Material counts differ from shared snapshot");
@@ -168,9 +205,16 @@ public final class FeedbackCompression {
         var expressions=new ArrayList<Expression>();
         Comparator<Unit> ranking=Comparator.<Unit,Boolean>comparing(u->u.likeCount()==null).thenComparing(u->u.likeCount()==null?0L:u.likeCount(),Comparator.reverseOrder()).thenComparing(Unit::id);
         for(var members:exact.values()){members.sort(ranking);expressions.add(new Expression(members.get(0),List.copyOf(members)));}
-        if((long)expressions.size()*embedding.dimension()*Float.BYTES*3>policy.vectorBytes())throw new AgentException("MATERIAL_BUDGET_EXCEEDED","Task vector memory quota exceeded");
+        long memorySeats=policy.vectorBytes()/(3L*Float.BYTES*embedding.dimension());
+        if(rerank!=null) {
+            var screen=screen(expressions,(int)Math.min(MAX_VECTOR_ENTRIES,memorySeats),activity,control);
+            var encoded=encode(owner,request,screen.admitted(),control,reserveEmbedding,FeedbackVectorIndex.Origin.REPORT_ANALYSIS);
+            return fiveBuckets(manifest,raw,excluded,rows,screen.admitted(),encoded,control,mergeStats(partitions),rerank,
+                    screen.skipped(),screen.interaction());
+        }
+        if(expressions.size()>memorySeats)throw new AgentException("MATERIAL_BUDGET_EXCEEDED","Task vector memory quota exceeded");
         var encoded=encode(owner,request,expressions,control,reserveEmbedding,FeedbackVectorIndex.Origin.REPORT_ANALYSIS);
-        if(FIVE_VERSION.equals(request.rulesVersion()) || rerank!=null)return fiveBuckets(manifest,raw,excluded,rows,expressions,encoded,control,mergeStats(partitions),rerank);
+        if(FIVE_VERSION.equals(request.rulesVersion()))return fiveBuckets(manifest,raw,excluded,rows,expressions,encoded,control,mergeStats(partitions),null,List.of(),BY_LIKES);
         var assigned=new BitSet(expressions.size());var clusters=new ArrayList<Cluster>();var inputs=new ArrayList<FeedbackModels.Input>();
         var allGroups=new ArrayList<FeedbackModels.Group>();int reps=0,bytes=0;
         for(int seed=0;seed<expressions.size();seed++){
@@ -238,9 +282,84 @@ public final class FeedbackCompression {
         return new Material(VERSION,policy,revision(),manifest,raw,new Counts(comments,rows.size()-comments,0,0,people.size()),excluded,expressions.size(),clusters,inputs,reps,bytes,List.of(),List.of(),null,mergeStats(partitions));
     }
     private SourceStats mergeStats(List<SourceMaterial> parts){var daily=new TreeMap<String,Long>();var playback=new TreeMap<Long,Long>();long missing=0;for(var part:parts){if(part.stats()==null)return null;part.stats().daily().forEach((k,v)->daily.merge(k,v,Math::addExact));part.stats().playback().forEach((k,v)->playback.merge(k,v,Math::addExact));missing=Math.addExact(missing,part.stats().playbackMissing());if(daily.size()+playback.size()>MAX_STATS_KEYS)return null;}return new SourceStats(daily,playback,missing);}
-    private Material fiveBuckets(Blob manifest,Counts raw,List<Excluded> excluded,List<Unit> rows,List<Expression> expressions,List<float[]> encoded,CallControl control,SourceStats stats,List<RerankBucket> rerank){
+    private Screening screen(List<Expression> expressions,int limit,Map<String,FeedbackDiscussionMaterials.Activity> activity,CallControl control) {
+        java.util.function.ToDoubleFunction<Unit> score=row->{
+            if(row.source()!=Source.COMMENT)return 0;
+            var children=activity.get(row.id());
+            double ownLikes=Objects.requireNonNullElse(row.likeCount(),0L);
+            return children==null?ownLikes:ownLikes+children.highestLike()+children.replyCount();
+        };
+        Comparator<Unit> interaction=Comparator.comparingDouble(score).reversed().thenComparing(BY_LIKES);
+        if(expressions.size()<=limit)return new Screening(expressions,List.of(),interaction);
+        if(limit==0)throw new AgentException("MATERIAL_BUDGET_EXCEEDED","Task vector memory quota cannot hold one expression");
+        var candidates=expressions.stream().map(expression->expression.exemplar().source()==Source.COMMENT
+                ?new Expression(expression.members().stream().min(interaction).orElseThrow(),expression.members())
+                :expression).toList();
+        check(control);
+        var admitted=new LinkedHashSet<Expression>();
+        int high=limit*40/100, danmaku=limit*30/100, longComments=limit*20/100;
+        candidates.stream().filter(e->score.applyAsDouble(e.exemplar())>0)
+                .sorted(Comparator.comparing(Expression::exemplar,interaction)).limit(high).forEach(admitted::add);
+        var repeats=new HashMap<String,Long>();
+        candidates.stream().filter(e->e.exemplar().source()==Source.DANMAKU)
+                .forEach(e->repeats.merge(e.exemplar().text(),(long)e.members().size(),Long::sum));
+        var playOrder=candidates.stream().filter(e->e.exemplar().source()==Source.DANMAKU)
+                .sorted(Comparator.<Expression>comparingLong(e->repeats.get(e.exemplar().text())).reversed()
+                        .thenComparing(e->e.exemplar().id())).toList();
+        var repeatedTexts=new HashSet<String>();
+        playOrder.stream().filter(e->repeats.get(e.exemplar().text())>1 && repeatedTexts.add(e.exemplar().text()))
+                .limit((high+danmaku-admitted.size())/2).forEach(admitted::add);
+        sampleEvenly(playOrder,admitted,high+danmaku,e->playbackSlot(e.exemplar()));
+        var lengths=new HashMap<Expression,Long>();
+        for(var candidate:candidates){
+            check(control);
+            var row=candidate.exemplar();
+            if(admitted.contains(candidate) || row.source()!=Source.COMMENT || FeedbackDiscussionMaterials.isReply(row)
+                    || !Objects.equals(row.likeCount(),0L))continue;
+            long length=FeedbackTextQuality.effectiveChars(row.text(),Integer.MAX_VALUE);
+            if(length>=MIN_LONG_COMMENT_CHARS)lengths.put(candidate,length);
+        }
+        lengths.keySet().stream().sorted(Comparator.<Expression>comparingLong(lengths::get).reversed()
+                .thenComparing(e->e.exemplar().id())).limit(high+danmaku+longComments-admitted.size()).forEach(admitted::add);
+        long oldest=candidates.stream().map(Expression::exemplar).filter(u->u.source()==Source.COMMENT && u.createdAt()!=null)
+                .mapToLong(u->u.createdAt().getEpochSecond()).min().orElse(0);
+        long newest=candidates.stream().map(Expression::exemplar).filter(u->u.source()==Source.COMMENT && u.createdAt()!=null)
+                .mapToLong(u->u.createdAt().getEpochSecond()).max().orElse(oldest);
+        long commentBucket=Math.max(1,(newest-oldest)/32+1);
+        sampleEvenly(candidates,admitted,limit,e->e.exemplar().source()==Source.DANMAKU?playbackSlot(e.exemplar()):
+                e.exemplar().createdAt()==null?-1L:-2-(e.exemplar().createdAt().getEpochSecond()-oldest)/commentBucket);
+        var skipped=candidates.stream().filter(e->!admitted.contains(e)).toList();
+        return new Screening(List.copyOf(admitted),skipped,interaction);
+    }
+    private long playbackSlot(Unit row){return row.playbackMs()==null?Long.MAX_VALUE:row.playbackMs()/policy.playbackBucketMs();}
+    private static void sampleEvenly(List<Expression> candidates,Set<Expression> admitted,int limit,
+                                     java.util.function.ToLongFunction<Expression> slot) {
+        var bins=new TreeMap<Long,ArrayDeque<Expression>>();
+        for(var e:candidates)if(!admitted.contains(e))bins.computeIfAbsent(slot.applyAsLong(e),key->new ArrayDeque<>()).add(e);
+        var queue=new ArrayDeque<>(bins.values());
+        if(admitted.size()+queue.size()>limit && admitted.size()<limit){
+            int seats=limit-admitted.size();
+            var ordered=List.copyOf(queue);
+            for(int i=0;i<seats;i++)admitted.add(ordered.get((int)((2L*i+1)*ordered.size()/(2L*seats))).removeFirst());
+            return;
+        }
+        while(admitted.size()<limit && !queue.isEmpty()){
+            var bin=queue.removeFirst();
+            admitted.add(bin.removeFirst());
+            if(!bin.isEmpty())queue.addLast(bin);
+        }
+    }
+    private static boolean isLongRoot(Unit row){
+        return !FeedbackDiscussionMaterials.isReply(row) && isLongComment(row);
+    }
+    private static boolean isLongComment(Unit row){
+        return row.source()==Source.COMMENT && FeedbackTextQuality.effectiveChars(row.text(),MIN_LONG_COMMENT_CHARS)>=MIN_LONG_COMMENT_CHARS;
+    }
+    private Material fiveBuckets(Blob manifest,Counts raw,List<Excluded> excluded,List<Unit> rows,List<Expression> expressions,List<float[]> encoded,CallControl control,SourceStats stats,List<RerankBucket> rerank,List<Expression> skipped,Comparator<Unit> interaction){
+        var shortlistOrder=skipped.isEmpty()?BY_LIKES:interaction;
         var eligibleIndices=new ArrayList<Integer>();var unclassified=new ArrayList<String>();
         if(rerank!=null)rows.stream().filter(FeedbackDiscussionMaterials::isReply).map(Unit::id).forEach(unclassified::add);
+        for(var expression:skipped)expression.members().forEach(u->unclassified.add(u.id()));
         for(int n=0;n<expressions.size();n++){if(contextDependent(expressions.get(n).exemplar()))expressions.get(n).members().forEach(u->unclassified.add(u.id()));else eligibleIndices.add(n);}
         var transformed=FeedbackVectorTransform.apply(eligibleIndices.stream().map(encoded::get).toList(),buckets,control);
         if(transformed.mode().equals("TASK_CENTERED_COSINE")){
@@ -266,14 +385,22 @@ public final class FeedbackCompression {
                         .reversed().thenComparing(n->expressions.get(n).exemplar().id())).toList();
                 // Playback times retain distinct source records, but cannot consume multiple evidence slots.
                 var distinct=new LinkedHashMap<Exact,Integer>();
+                int centerIndex=ordered.get(0);
                 for(int n:ordered){var row=expressions.get(n).exemplar();
-                    distinct.putIfAbsent(new Exact(row.source(),row.text(),row.replyContext(),row.author(),null),n);}
+                    distinct.merge(new Exact(row.source(),row.text(),row.replyContext(),row.author(),null),n,(first,next)->
+                            first!=centerIndex && shortlistOrder.compare(expressions.get(next).exemplar(),expressions.get(first).exemplar())<0?next:first);}
                 var unique=List.copyOf(distinct.values());
                 var anchor=expressions.get(unique.get(0));
-                var candidates=unique.stream().skip(1).limit(FeedbackReranker.CANDIDATES_PER_BUCKET).map(expressions::get)
-                        .map(e->new Candidate(representative(e.exemplar(),e.members().size(),manifest.sha256(),256,256),
-                                e.members().stream().map(Unit::id).toList())).toList();
-                rerank.add(new RerankBucket(id,representative(anchor.exemplar(),anchor.members().size(),manifest.sha256(),256,256),candidates));
+                var others=unique.stream().skip(1).map(expressions::get).toList();
+                var highLikes=others.stream().filter(e->e.exemplar().likeCount()!=null || !skipped.isEmpty() && e.exemplar().source()==Source.COMMENT)
+                        .sorted(Comparator.comparing(Expression::exemplar,shortlistOrder)).limit(HIGH_LIKE_CANDIDATES).toList();
+                var shortlist=new LinkedHashSet<>(highLikes);
+                shortlist.addAll(others);
+                var candidates=shortlist.stream().limit(FeedbackReranker.CANDIDATES_PER_BUCKET)
+                        .map(e->rankingCandidate(e,manifest.sha256())).toList();
+                var likedIds=new HashSet<String>();
+                highLikes.forEach(e->likedIds.add(e.exemplar().id()));
+                rerank.add(new RerankBucket(id,rankingCandidate(anchor,manifest.sha256()),candidates,likedIds));
                 clusters.add(new Cluster(id,members.stream().map(Unit::id).toList(),List.of()));
                 continue;
             }
@@ -312,8 +439,11 @@ public final class FeedbackCompression {
             if(batchBytes+size>policy.batchBytes() && !batch.isEmpty()){inputs.add(new FeedbackModels.Input(WorkKind.CLASSIFY,batch,List.of(),null));batch=new ArrayList<>();batchBytes=0;}batch.addAll(groups);batchBytes+=size;}
         if(!batch.isEmpty())inputs.add(new FeedbackModels.Input(WorkKind.CLASSIFY,batch,List.of(),null));
         var people=new HashSet<String>();rows.stream().filter(u->u.userId()!=null).forEach(u->people.add(u.userId()));long comments=rows.stream().filter(u->u.source()==Source.COMMENT).count();
-        var examples=new ArrayList<Representative>();var unclassifiedSet=new HashSet<>(unclassified);
-        rows.stream().filter(u->unclassifiedSet.contains(u.id())).sorted(Comparator.<Unit,Boolean>comparing(u->u.likeCount()==null).thenComparing(u->u.likeCount()==null?0L:u.likeCount(),Comparator.reverseOrder()).thenComparing(Unit::id)).limit(3).forEach(u->examples.add(representative(u,1,manifest.sha256())));
+        var unclassifiedSet=new HashSet<>(unclassified);
+        var candidates=rows.stream().filter(u->unclassifiedSet.contains(u.id()));
+        if(rerank!=null)candidates=candidates.filter(skipped.isEmpty()?FeedbackCompression::isLongComment:FeedbackCompression::isLongRoot);
+        var examples=candidates.sorted(interaction).limit(rerank==null?3:INDEPENDENT_COMMENTS)
+                .map(u->rerank==null?representative(u,1,manifest.sha256()):representative(u,1,manifest.sha256(),256,256)).toList();
         var metric=new BucketMetric(transformed.mode(),transformed.fallback(),transformed.threshold(),transformed.vectors().size(),transformed.mode().equals("TASK_CENTERED_COSINE")?"task-mean-centered-v1":"raw-cosine-v1");
         com.tianmu.agent.harness.trace.TraceAttributes.apply(io.opentelemetry.api.trace.Span.current(),Map.of(
                 "analysis.bucket_sizes",clusters.stream().map(c->c.id()+":"+c.members().size()).toList(),
@@ -331,6 +461,7 @@ public final class FeedbackCompression {
     }
     /** Preheat every accepted record with exactly the report's cleaning, version and text projection. */
     public void warm(AccessScope owner,long video,List<Unit> rows,CallControl control,Runnable reserve){
+        if(vectors==null)throw new AgentException("VECTOR_REQUIRED","Feedback vector prewarm requires an external index");
         if(rows.size()>16)throw new IllegalArgumentException("Warm batch exceeds 16 records");
         var accepted=new ArrayList<Unit>();
         for(var source:Source.values())accepted.addAll(prepare(source,rows.stream().filter(u->u.source()==source).toList(),control).eligible().stream().filter(u->!FeedbackDiscussionMaterials.isReply(u)).toList());
@@ -339,6 +470,7 @@ public final class FeedbackCompression {
         encode(owner,request,accepted.stream().map(u->new Expression(u,List.of(u))).toList(),control,reserve,FeedbackVectorIndex.Origin.PREWARM);
     }
     private List<float[]> encode(AccessScope owner,Request request,List<Expression> expressions,CallControl control,Runnable reserve,FeedbackVectorIndex.Origin origin){
+        FeedbackVectorIndex index = vectors == null ? new MemoryFeedbackVectorIndex(embedding.dimension()) : vectors;
         var out=new ArrayList<float[]>(Collections.nCopies(expressions.size(),null));
         var provenanceRecords=new ArrayList<Map<String,Object>>();
         int cacheHits=0,generated=0,failed=0,prewarmHits=0,reportHits=0,unknownHits=0;boolean complete=false;
@@ -351,13 +483,13 @@ public final class FeedbackCompression {
                     if(size>60000)throw new AgentException("EMBEDDING_INPUT_TOO_LARGE","One expression exceeds embedding input quota");
                     if(requestBytes+size>60000)break;requestBytes+=size;end++;}
                 var part=positions.subList(offset,end);offset=end;var refs=part.stream().map(i->FeedbackVectorIndex.Reference.from(expressions.get(i).exemplar())).toList();
-                var found=vectors.fetchEntries(ns,refs,control);var cached=new HashMap<FeedbackVectorIndex.Reference,List<Float>>();
+                var found=index.fetchEntries(ns,refs,control);var cached=new HashMap<FeedbackVectorIndex.Reference,List<Float>>();
                 for(var ref:refs){var entry=found.get(ref);if(entry==null)continue;cached.put(ref,entry.vector());provenanceRecords.add(Map.of("reference",ref,"provenance",entry.provenance(),"outcome","CACHE_HIT"));switch(entry.provenance().origin()){case PREWARM->prewarmHits++;case REPORT_ANALYSIS->reportHits++;case UNKNOWN->unknownHits++;}}
                 var missing=new ArrayList<Integer>();for(int i=0;i<refs.size();i++)if(!cached.containsKey(refs.get(i)))missing.add(i);
                 cacheHits+=refs.size()-missing.size();
                 if(!missing.isEmpty())try{reserve.run();var computed=embedding.embed(missing.stream().map(i->expressions.get(part.get(i)).exemplar().text()).toList(),control);if(computed.size()!=missing.size())throw new AgentException("EMBEDDING_PROTOCOL_ERROR","Embedding member count mismatch");
                     var provenance=new FeedbackVectorIndex.Provenance(origin,java.time.Instant.now(),ns.embeddingVersion());
-                    var entries=new ArrayList<FeedbackVectorIndex.Entry>();for(int i=0;i<missing.size();i++){var ref=refs.get(missing.get(i));cached.put(ref,computed.get(i));entries.add(new FeedbackVectorIndex.Entry(ref,computed.get(i),provenance));}vectors.upsert(ns,entries,control);generated+=missing.size();
+                    var entries=new ArrayList<FeedbackVectorIndex.Entry>();for(int i=0;i<missing.size();i++){var ref=refs.get(missing.get(i));cached.put(ref,computed.get(i));entries.add(new FeedbackVectorIndex.Entry(ref,computed.get(i),provenance));}index.upsert(ns,entries,control);generated+=missing.size();
                     for(var entry:entries)provenanceRecords.add(Map.of("reference",entry.reference(),"provenance",entry.provenance(),"outcome","GENERATED"));
                 }catch(RuntimeException failure){failed+=missing.size();throw failure;}
                 for(int i=0;i<part.size();i++){var v=cached.get(refs.get(i));if(v==null || v.size()!=embedding.dimension())throw new AgentException("EMBEDDING_PROTOCOL_ERROR","Embedding dimensions mismatch");float[] f=new float[v.size()];for(int n=0;n<f.length;n++){f[n]=v.get(n);if(!Float.isFinite(f[n]))throw new AgentException("EMBEDDING_PROTOCOL_ERROR","Invalid embedding value");}normalize(f);out.set(part.get(i),f);}
@@ -375,13 +507,20 @@ public final class FeedbackCompression {
         var m=new LinkedHashMap<String,Object>();m.put("id",r.id());m.put("text",r.text());m.put("context",r.context());m.put("source",r.source());
         m.put("playback_ms",r.playbackMs());m.put("likes",r.likes());m.put("likes_available",r.likes()!=null);m.put("exact_messages",r.exactMessages());m.put("excerpt",r.excerpt());return m;
     }).toList());}
+    Representative representativeFor(Unit u,long frequency,String snapshotHash){
+        return representative(u,frequency,snapshotHash,256,256);
+    }
     private Representative representative(Unit u,long frequency,String snapshotHash){
         return representative(u,frequency,snapshotHash,policy.textChars(),policy.contextChars());
     }
     private Representative representative(Unit u,long frequency,String snapshotHash,int textLimit,int contextLimit){
         String text=clip(u.text(),textLimit),context=clip(u.replyContext(),contextLimit);
         return new Representative(u.id(),u.source(),text,context,u.playbackMs(),u.likeCount(),frequency,!text.equals(u.text()),
-            excerpt(u.id(),"clean_text",snapshotHash,u.text(),text),context.isEmpty()?null:excerpt(u.id(),"replyContext",snapshotHash,u.replyContext(),context));
+            excerpt(u.id(),"clean_text",snapshotHash,u.text(),text),context.isEmpty()?null:excerpt(u.id(),"replyContext",snapshotHash,u.replyContext(),context),List.of(),u.createdAt(),u.authorNickname(),u.reply());
+    }
+    private Candidate rankingCandidate(Expression expression,String snapshotHash){
+        return new Candidate(representative(expression.exemplar(),expression.members().size(),snapshotHash,256,256),
+                expression.members().stream().map(Unit::id).toList());
     }
     private static Excerpt excerpt(String id,String field,String snapshotHash,String original,String selected){return new Excerpt(id,field,snapshotHash,FeedbackObjects.sha(original.getBytes(java.nio.charset.StandardCharsets.UTF_8)),0,selected.codePointCount(0,selected.length()),original.codePointCount(0,original.length()));}
     private int compare(Expression a,Expression b,float[] av,float[] bv,float[] center){

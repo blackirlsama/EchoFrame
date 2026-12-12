@@ -35,11 +35,19 @@ public final class AgentTypes {
         public ToolCall { arguments = ImmutablePayload.map(arguments);assistantText=assistantText==null?"":assistantText;if(assistantText.length()>8000 || reasoningContent!=null && reasoningContent.length()>131072)throw new IllegalArgumentException("Assistant tool text exceeds limit"); }
     }
     public record AnswerNote(String label, String text, Instant updatedAt, String timezone) {}
-    public record Answer(String text, List<String> evidenceIds, List<AnswerNote> dataNotes) {
+    public record Answer(String text, List<String> evidenceIds, List<AnswerNote> dataNotes,
+                         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+                         boolean userOnlyText) {
         public Answer(String text, List<String> evidenceIds) { this(text, evidenceIds, List.of()); }
+        public Answer(String text, List<String> evidenceIds, List<AnswerNote> dataNotes) {
+            this(text, evidenceIds, dataNotes, false);
+        }
         public Answer {
             evidenceIds = List.copyOf(evidenceIds);
             dataNotes = dataNotes == null ? List.of() : List.copyOf(dataNotes);
+        }
+        public String modelText() {
+            return userOnlyText ? "已向用户展示上次报告中关键词命中的原话与可核实的回复上文。" : text;
         }
     }
     public record Decision(Kind kind, ToolCall call, Answer answer, String clarification,List<ToolCall> additionalCalls) {

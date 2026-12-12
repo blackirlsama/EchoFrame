@@ -107,7 +107,8 @@ class EvaluationBaselineTest {
                     var end=Instant.parse(run.path("createdAt").asText()).atZone(ZoneId.of("Asia/Shanghai")).toLocalDateTime().withNano(0);
                     assertEquals(end,LocalDateTime.parse(c.path("end").asText()));
                     assertEquals(com.tianmu.agent.core.DanmakuTypes.ALL_TIME_START,LocalDateTime.parse(c.path("start").asText()));
-                    assertEquals(3,run.path("preparationCalls").asInt());
+                    assertEquals(1,run.path("preparationCalls").asInt());
+                    assertTrue(run.path("preparation").path("skippedStages").toString().contains("emotion"));
                 }
                 case "clarification" -> {
                     assertEquals("NEEDS_INPUT", run.path("status").asText());
@@ -119,7 +120,10 @@ class EvaluationBaselineTest {
                 }
                 case "forbidden" -> {
                     assertEquals("FAILED", run.path("status").asText()); assertEquals("FORBIDDEN", run.path("errorCode").asText());
-                    assertTrue(run.path("answer").isNull()); assertEquals(queriesBefore, query.calls.get());
+                    assertTrue(run.path("answer").path("text").asText().contains("当前账号"));
+                    assertTrue(run.path("answer").path("evidenceIds").isEmpty());
+                    assertEquals(0, run.path("totalModelCalls").asInt());
+                    assertEquals(queriesBefore, query.calls.get());
                 }
                 case "cross_run" -> {
                     verifyMetric(run, id, 128, "alice");

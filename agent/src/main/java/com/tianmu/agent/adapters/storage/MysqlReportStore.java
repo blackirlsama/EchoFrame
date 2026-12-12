@@ -25,7 +25,7 @@ final class MysqlReportStore implements ReportStore {
     private final Access access;
     MysqlReportStore(JdbcTemplate db, ObjectStore objects, Access access) { this.db = db; this.objects = objects; this.access = access; }
     @Override public ReportRef saveReport(UUID runId, AccessScope owner, String evidenceId, byte[] html) {
-        if (html.length > 262144) throw new AgentException("ARTIFACT_TOO_LARGE", "Report exceeds 256 KiB");
+        if (html.length > ReportStore.MAX_REPORT_BYTES) throw new AgentException("ARTIFACT_TOO_LARGE", "Report exceeds 256 KiB");
         var evidence = access.load(runId, owner).execution().evidence().get(evidenceId);
         if (evidence == null || evidence.analysis() == null && evidence.videoContent() == null && evidence.feedback()==null) throw new AgentException("INVALID_EVIDENCE", "Report evidence required");
         String id = "rp_" + UUID.randomUUID(), object = id + ".html", digest = FileObjectStore.hash(html);

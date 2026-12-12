@@ -5,9 +5,14 @@ import com.tianmu.agent.core.StopReason;
 import com.tianmu.agent.core.AgentException;
 import com.tianmu.agent.core.AgentTypes.*;
 import com.tianmu.agent.core.ExecutionPolicySnapshot;
+import com.tianmu.agent.core.FeedbackAnalysis.Source;
+import com.tianmu.agent.core.FeedbackAnalysis.WorkKind;
 import com.tianmu.agent.core.MemoryTypes;
 import com.tianmu.agent.core.TaskTypes.*;
 import com.tianmu.agent.core.PreparationTypes.*;
+import com.tianmu.agent.feedback.FeedbackModels;
+import com.tianmu.agent.feedback.FeedbackReportWriting;
+import com.tianmu.agent.feedback.FeedbackRerankConfirmation;
 import com.tianmu.agent.runtime.control.*;
 import com.tianmu.agent.prompt.PromptCatalog;
 import com.fasterxml.jackson.databind.*;
@@ -23,6 +28,34 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class DeepSeekAdapterTest {
     final ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+
+    @Test void preparationAcceptsAnEmptyClarificationFlagOnlyWithAnExplicitNoQuestionShape() throws Exception {
+        var value = (com.fasterxml.jackson.databind.node.ObjectNode) mapper.readTree("""
+                {
+                  "primary": "audience-report", "related": [], "matchedVideoIds": ["21"],
+                  "sources": ["video", "comment"], "deliveryMode": "report", "reportFocus": "",
+                  "timeRange": {"mode": "all_time", "start": null, "end": null}, "playbackRange": null,
+                  "forceReanalysis": true, "forceVideoRefresh": true, "screenTextOnly": false, "continuePriorFocus": true,
+                  "needsClarification": null, "clarificationQuestion": null, "issue": "NONE", "missingFields": []
+                }
+                """);
+        var plan = DeepSeekPreparationModel.parsePlan(value);
+        assertFalse(plan.needsClarification());
+        assertTrue(plan.forceVideoRefresh());
+
+        var withMissing = value.deepCopy();
+        withMissing.put("issue", "MISSING_FIELDS");
+        withMissing.putArray("missingFields").add("time_range");
+        assertThrows(IllegalArgumentException.class, () -> DeepSeekPreparationModel.parsePlan(withMissing));
+
+        var withQuestion = value.deepCopy();
+        withQuestion.put("clarificationQuestion", "要处理哪段视频？");
+        assertThrows(IllegalArgumentException.class, () -> DeepSeekPreparationModel.parsePlan(withQuestion));
+
+        value.remove("needsClarification");
+        assertThrows(IllegalArgumentException.class, () -> DeepSeekPreparationModel.parsePlan(value));
+    }
+
     HttpServer server;
     DeepSeekProperties properties;
     DeepSeekClient client;
@@ -101,14 +134,114 @@ class DeepSeekAdapterTest {
         var error=assertThrows(AgentException.class,()->{if(streaming)client.completeHarness("deepseek-flash",messages,List.of(),128,rejected.withTextOutput(text->{}));else client.complete("deepseek-flash",messages,128,rejected);});
         assertEquals("MEMORY_CONTEXT_INVALIDATED",error.code());assertTrue(requests.isEmpty());
     }
+    @Test void confirmationRecoversWrongGroupButRejectsInventedExpressionsWithoutRetry(){
+        var models=new DeepSeekFeedbackModels(client,properties,mapper,new PromptCatalog());
+        var comment=new com.tianmu.agent.feedback.FeedbackModels.Group("C:1",
+                com.tianmu.agent.core.FeedbackAnalysis.Source.COMMENT,"观众希望展示相机菜单的具体位置。","",false,null,1,
+                List.of("C:1"),"D1",10L);
+        var input=new com.tianmu.agent.feedback.FeedbackModels.Input(com.tianmu.agent.core.FeedbackAnalysis.WorkKind.CLASSIFY,
+                List.of(comment),List.of(),null);
+        String result="""
+                {"topics":[{"title":"菜单说明","observation":"观众希望看到菜单的具体位置。","evidence":[{"groupId":"写错的分组","expressionId":"E1"}],"quotes":["E1"],"frameMs":[]}]}
+                """;
+        answer=request->result;
+        assertEquals(List.of("C:1"),models.confirmReranked(input,control()).get(0).members());
+        assertEquals(1,requests.size());
+        answer=request->result.replace("E1","E999");
+        assertEquals("INVALID_ANALYSIS",assertThrows(AgentException.class,()->models.confirmReranked(input,control())).code());
+        assertEquals(2,requests.size());
+        answer=request->"{\"topics\":[]}";
+        assertEquals(List.of(),models.confirmReranked(input,control()));
+        assertEquals(3,requests.size());
+    }
     @Test void rerankedConfirmationAcceptsFiveKilobytesButKeepsABound() {
         var normal=List.of(Map.of("role","user","content","a".repeat(5000)));
         assertDoesNotThrow(() -> client.completeFeedbackOnce(properties.analysisModel(),normal,control()));
         assertEquals(1,requests.size());
-        var excessive=List.of(Map.of("role","user","content","a".repeat(17000)));
+        var excessive=List.of(Map.of("role","user","content","a".repeat(DeepSeekClient.FEEDBACK_CONFIRMATION_MAX_INPUT_BYTES+1024)));
         var error=assertThrows(AgentException.class,() -> client.completeFeedbackOnce(properties.analysisModel(),excessive,control()));
         assertEquals("MODEL_CONTEXT_TOO_LARGE",error.code());
         assertEquals(1,requests.size());
+    }
+    @Test void summaryWithoutRequiredTopicsIsRejectedBeforeASeparateCorrectedWrite() throws Exception {
+        var models=new DeepSeekFeedbackModels(client,properties,mapper,new PromptCatalog());
+        var topic=new com.tianmu.agent.core.FeedbackAnalysis.Topic("confirmed-topic","流畅度","希望改善滚动流畅度","",
+                List.of("C:1"),1,0);
+        var group=new FeedbackModels.Group("C:1",Source.COMMENT,"希望滚动更流畅。","",false,null,1,List.of("C:1"),"G1");
+        var input=new FeedbackModels.Input(WorkKind.MERGE,List.of(group),List.of(topic),null);
+        answer=request->"{\"overallSummary\":[\"反馈涉及滚动流畅度。\"]}";
+        var rejected=assertThrows(AgentException.class,()->models.writeReportDraft(input,control()));
+        assertTrue(rejected.getMessage().contains(FeedbackReportWriting.MISSING_TOPICS));
+        assertEquals(1,requests.size(),"The provider adapter must not retry on its own");
+        var correction=new FeedbackModels.Correction(List.of(),List.of(),List.of(),List.of(),FeedbackReportWriting.MISSING_TOPICS,1);
+        var corrected=new FeedbackModels.Input(WorkKind.MERGE,input.groups(),input.children(),null,correction);
+        answer=request->"{\"topics\":[{\"topicId\":\"T1\",\"observation\":\"观众希望滚动更流畅。\",\"recommendation\":\"\"}]}";
+        assertEquals(List.of(topic.id()),models.writeReportDraft(corrected,control()).topics().get(0).members());
+        assertEquals(2,requests.size());
+        var payload=mapper.readTree(requests.get(1).path("messages").get(1).path("content").asText());
+        assertEquals(FeedbackReportWriting.MISSING_TOPICS,payload.path("correction").path("issue").asText());
+        assertEquals("T1",payload.path("topics").get(0).path("topicId").asText());
+        assertTrue(payload.path("correction").path("instruction").asText().contains("总览不能代替主题正文"));
+    }
+    @Test void exaggerationCorrectionGuidesReportWritingWithExplicitBannedWords() throws Exception {
+        var models=new DeepSeekFeedbackModels(client,properties,mapper,new PromptCatalog());
+        var topic=new com.tianmu.agent.core.FeedbackAnalysis.Topic("confirmed-topic","情绪讨论","情绪并不一边倒","",
+                List.of("C:1"),1,0);
+        var group=new FeedbackModels.Group("C:1",Source.COMMENT,"有人喜欢也有人犹豫。","",false,null,1,List.of("C:1"),"G1");
+        var correction=new FeedbackModels.Correction(List.of(),List.of(),List.of(),List.of(),"NARRATIVE_EXAGGERATION",1);
+        var corrected=new FeedbackModels.Input(WorkKind.MERGE,List.of(group),List.of(topic),null,correction);
+        answer=request->"{\"overallSummary\":[\"观众既有肯定也有犹豫。\"],\"topics\":[{\"topicId\":\"T1\",\"observation\":\"观众对不同点各有看法。\",\"recommendation\":\"\"}]}";
+        assertEquals(List.of(topic.id()),models.writeReportDraft(corrected,control()).topics().get(0).members());
+        assertEquals(1,requests.size());
+        var payload=mapper.readTree(requests.get(0).path("messages").get(1).path("content").asText());
+        assertEquals("NARRATIVE_EXAGGERATION",payload.path("correction").path("issue").asText());
+        String instruction=payload.path("correction").path("instruction").asText();
+        for(String hint:List.of("overallSummary","大多数","清一色","一边倒","普遍认为","所有人都","完整输出所有确认主题")){
+            assertTrue(instruction.contains(hint),"Missing hint "+hint+" in "+instruction);
+        }
+    }
+    @Test void largeCommentThreadsKeepTheirFullEvidenceInsideTheRerankedConfirmationLimit() throws Exception {
+        var groups=new ArrayList<FeedbackModels.Group>();
+        for(int i=0;i<28;i++){
+            String root="C:"+i+"00123456789", first="C:"+i+"00234567890", next="C:"+i+"00345678901";
+            var replies=List.of(new FeedbackModels.Reply(first,root,"建议在说明里补一张尺寸表。",null),
+                    new FeedbackModels.Reply(next,first,"我更关心这两个接口能否同时使用。",0L,true));
+            groups.add(new FeedbackModels.Group(root,Source.COMMENT,"希望在下一期解释不同规格的接口和用法。",
+                    i%5==0?"同一串讨论中有补充信息。":"",false,null,3,List.of(root,first,next),"G1",null,replies));
+        }
+        var expected=mapper.readTree(mapper.writeValueAsBytes(FeedbackRerankConfirmation.confirmationEvidence(groups)));
+        var prompts=new PromptCatalog();
+        var original=client.messages(prompts.text("feedback.confirm-reranked"),Map.of("evidence",expected,"max_topics",5));
+        assertTrue(mapper.writeValueAsBytes(original).length>DeepSeekClient.FEEDBACK_CONFIRMATION_INPUT_BYTES);
+        answer=request->"{\"topics\":[]}";
+        var models=new DeepSeekFeedbackModels(client,properties,mapper,prompts);
+        assertEquals(List.of(),models.confirmReranked(new FeedbackModels.Input(WorkKind.CLASSIFY,groups,List.of(),null),control()));
+
+        assertEquals(1,requests.size());
+        var messages=requests.get(0).required("messages");
+        assertTrue(mapper.writeValueAsBytes(messages).length<=DeepSeekClient.FEEDBACK_CONFIRMATION_INPUT_BYTES);
+        var payload=mapper.readTree(messages.get(1).required("content").asText());
+        var fields=payload.required("evidenceFields");
+        var replyFields=payload.required("replyFields");
+        var compactRows=payload.required("evidence");
+        assertEquals(expected.size(),compactRows.size());
+        for(int i=0;i<compactRows.size();i++){
+            var originalRow=expected.get(i);
+            var compactRow=compactRows.get(i);
+            for(int j=0;j<fields.size();j++){
+                String field=fields.get(j).asText();
+                if("replies".equals(field)){
+                    var originalReplies=originalRow.required(field);
+                    var compactReplies=compactRow.get(j);
+                    assertEquals(originalReplies.size(),compactReplies.size());
+                    for(int k=0;k<originalReplies.size();k++)
+                        for(int l=0;l<replyFields.size();l++)
+                            assertEquals(originalReplies.get(k).required(replyFields.get(l).asText()),compactReplies.get(k).get(l));
+                }else{
+                    assertEquals(originalRow.required(field),compactRow.get(j));
+                }
+            }
+        }
     }
     Input candidateInput() {
         var old=input();var catalog=new com.tianmu.agent.preparation.IntentCandidateCatalog(new com.tianmu.agent.skill.SkillCatalog(),new com.tianmu.agent.tool.ToolCatalog());
@@ -765,5 +898,149 @@ class DeepSeekAdapterTest {
             assertInstanceOf(AgentException.class, error.getCause());
             assertEquals("CANCELLED", ((AgentException) error.getCause()).code());
         } finally { release.countDown(); worker.shutdownNow(); }
+    }
+    @Test void structuredOnceRepairsUnescapedInnerQuotesAndStillRejectsBrokenNonJson() {
+        var messages = List.of(Map.of("role", "user", "content", "Return JSON"));
+        answer = request -> "```json\n{\"topics\":[{\"observation\":\"观众说“为什么没有\"具体克数”（待作者补充）。\"}]}\n```";
+        var repaired = client.completeStructuredOnce(properties.analysisModel(), messages, 2048, 4096, control());
+        assertEquals("观众说“为什么没有\"具体克数”（待作者补充）。", repaired.path("topics").get(0).path("observation").asText());
+
+        answer = request -> "这不是JSON文本，直接失败。";
+        assertEquals("MODEL_ERROR", assertThrows(AgentException.class,
+                () -> client.completeStructuredOnce(properties.analysisModel(), messages, 2048, 4096, control())).code());
+    }
+    @Test void f03WithoutVideoConfirms22KbCompactedPayload() throws Exception {
+        var groups = new ArrayList<FeedbackModels.Group>();
+        for (int i = 0; i < 65; i++) {
+            String root = "C:" + i + "00123456789", replyId = "C:" + i + "00234567890";
+            var replies = List.of(new FeedbackModels.Reply(replyId, root, "铰链折痕和外屏边框在日常高频开合后的具体表现如何？", 0L, false));
+            groups.add(new FeedbackModels.Group(root, Source.COMMENT,
+                    "希望深入对比一下这台折叠屏在连续弯折一万次之后的屏幕平直度和铰链阻尼手感变化，尤其是折痕反光情况。",
+                    i % 4 == 0 ? "同串有多条实拍讨论。" : "", false, null, 2, List.of(root, replyId), "G1", null, replies));
+        }
+        var models = new DeepSeekFeedbackModels(client, properties, mapper, new PromptCatalog());
+        answer = request -> "{\"topics\":[]}";
+        assertEquals(List.of(), models.confirmReranked(new FeedbackModels.Input(WorkKind.CLASSIFY, groups, List.of(), null), control()));
+        assertEquals(1, requests.size());
+        var sentMessages = requests.get(0).required("messages");
+        int bytes = mapper.writeValueAsBytes(sentMessages).length;
+        assertTrue(bytes > DeepSeekClient.FEEDBACK_CONFIRMATION_INPUT_BYTES && bytes <= DeepSeekClient.FEEDBACK_CONFIRMATION_MAX_INPUT_BYTES,
+                "Expected F03 compacted payload in (16KB, 48KB], actual=" + bytes);
+        assertTrue(mapper.readTree(sentMessages.get(1).required("content").asText()).has("evidenceFields"));
+    }
+    @Test void f04WithVideoCompactsAndConfirms32KbPayload() throws Exception {
+        var groups = new ArrayList<FeedbackModels.Group>();
+        for (int i = 0; i < 68; i++) {
+            String root = "C:" + i + "10123456789", replyId = "C:" + i + "10234567890";
+            var replies = List.of(new FeedbackModels.Reply(replyId, root, "触摸屏和外接显示器在剪辑时间线缩放时的实际耗电差距有多大？", 0L, false));
+            groups.add(new FeedbackModels.Group(root, Source.COMMENT,
+                    "想了解PROLED XDR触控版在户外强光下看时间线和调色示波器时的反光抑制与续航表现。",
+                    i % 3 == 0 ? "补充了实测场景。" : "", false, null, 2, List.of(root, replyId), "G1", null, replies));
+        }
+        var moments = List.of(
+                new com.tianmu.agent.core.VideoContent.Moment(15_000L, "主播手持笔记本展示触控操作界面与屏幕反光效果。"),
+                new com.tianmu.agent.core.VideoContent.Moment(90_000L, "画面切换到户外亮度对比测试，屏幕左侧显示波形监看。"));
+        var video = new com.tianmu.agent.core.VideoContent.Facts("video-content-v1", 732004L, "v1", 0, 898_000L,
+                "展示MacBook Pro触控屏幕、反光抑制与功耗对比。", moments, "", "SAMPLED_FRAMES", List.of(15_000L, 90_000L), "vision", Instant.EPOCH);
+        var prompts = new PromptCatalog();
+        var originalPayload = new LinkedHashMap<String, Object>();
+        originalPayload.put("evidence", FeedbackRerankConfirmation.confirmationEvidence(groups));
+        originalPayload.put("max_topics", FeedbackRerankConfirmation.maxTopics(groups));
+        originalPayload.put("video_context", Map.of("summary", video.summary(), "moments", moments));
+        int uncompactedBytes = mapper.writeValueAsBytes(client.messages(prompts.text("feedback.confirm-reranked"), originalPayload)).length;
+        assertTrue(uncompactedBytes > 24_576, "Expected uncompacted F04 payload > 24576B, actual=" + uncompactedBytes);
+
+        var models = new DeepSeekFeedbackModels(client, properties, mapper, prompts);
+        answer = request -> "{\"topics\":[]}";
+        assertEquals(List.of(), models.confirmReranked(new FeedbackModels.Input(WorkKind.CLASSIFY, groups, List.of(), video), control()));
+        assertEquals(1, requests.size());
+        var sentMessages = requests.get(0).required("messages");
+        int compactedBytes = mapper.writeValueAsBytes(sentMessages).length;
+        assertTrue(compactedBytes <= DeepSeekClient.FEEDBACK_CONFIRMATION_MAX_INPUT_BYTES);
+        var sentJson = mapper.readTree(sentMessages.get(1).required("content").asText());
+        assertTrue(sentJson.has("evidenceFields"));
+        assertTrue(sentJson.has("replyFields"));
+        assertTrue(sentJson.has("video_context"));
+    }
+    @Test void f11WritingDraftAccepts25To30KbPayload() throws Exception {
+        var groups = new ArrayList<FeedbackModels.Group>();
+        var memberIds = new ArrayList<String>();
+        for (int i = 0; i < 65; i++) {
+            String id = "C:" + i + "20123456789";
+            memberIds.add(id);
+            groups.add(new FeedbackModels.Group(id, Source.COMMENT,
+                    "下肥牛之前先把洋葱丝和蒜末煸香，再沿着锅边淋一圈生抽和少许老抽，鸡蛋滑散后关火用余温拌匀会更嫩滑入味。",
+                    "", false, null, 1, List.of(id), "G1"));
+        }
+        var topic = new com.tianmu.agent.core.FeedbackAnalysis.Topic("t1", "火候与调味步骤", "观众讨论肥牛嫩度和鸡蛋时机。", "", memberIds, memberIds.size(), 0);
+        var input = new FeedbackModels.Input(WorkKind.MERGE, groups, List.of(topic), null);
+        answer = request -> "{\"overallSummary\":[\"关注火候与调味时机。\"],\"topics\":[{\"topicId\":\"T1\",\"observation\":\"关注火候与调味时机。\",\"recommendation\":\"建议补充下锅时机。\",\"recommendationEvidence\":[\"" + memberIds.get(0) + "\"]}]}";
+        var models = new DeepSeekFeedbackModels(client, properties, mapper, new PromptCatalog());
+        var draft = models.writeReportDraft(input, control());
+        assertEquals(1, draft.topics().size());
+        assertEquals(1, requests.size());
+        int sentBytes = mapper.writeValueAsBytes(requests.get(0).required("messages")).length;
+        assertTrue(sentBytes > 24_576 && sentBytes <= DeepSeekClient.FEEDBACK_WRITING_MAX_INPUT_BYTES,
+                "Expected F11 writing payload in (24KB, 48KB], actual=" + sentBytes);
+    }
+    @Test void feedbackConfirmationAndWritingStillRejectPayloadsAbove49152BytesLocally() {
+        var prompts = new PromptCatalog();
+        var models = new DeepSeekFeedbackModels(client, properties, mapper, prompts);
+        var bigGroups = new ArrayList<FeedbackModels.Group>();
+        var bigIds = new ArrayList<String>();
+        for (int i = 0; i < 180; i++) {
+            String id = "C:" + i + "30123456789";
+            bigIds.add(id);
+            bigGroups.add(new FeedbackModels.Group(id, Source.COMMENT,
+                    "这是一段故意构造得很长的观众讨论原话文本用于验证超过四十八千字节上限时必须在本地安全拦截并拒绝发送请求_" + i + "_" + "实测细节".repeat(12),
+                    "", false, null, 1, List.of(id), "G1"));
+        }
+        var video = new com.tianmu.agent.core.VideoContent.Facts("video-content-v1", 732099L, "v1", 0, 100_000L,
+                "概览", List.of(), "", "SAMPLED_FRAMES", List.of(1000L), "vision", Instant.EPOCH);
+        var confirmErr = assertThrows(AgentException.class,
+                () -> models.confirmReranked(new FeedbackModels.Input(WorkKind.CLASSIFY, bigGroups, List.of(), video), control()));
+        assertEquals("MODEL_CONTEXT_TOO_LARGE", confirmErr.code());
+        var bigTopic = new com.tianmu.agent.core.FeedbackAnalysis.Topic("t1", "超大汇总", "超大载荷", "", bigIds, bigIds.size(), 0);
+        var writeErr = assertThrows(AgentException.class,
+                () -> models.writeReportDraft(new FeedbackModels.Input(WorkKind.MERGE, bigGroups, List.of(bigTopic), null), control()));
+        assertEquals("MODEL_CONTEXT_TOO_LARGE", writeErr.code());
+        assertTrue(requests.isEmpty());
+    }
+    @Test void semanticVideoLookupEscalatesInstructionAfterEmptyFilteredSearch() {
+        var date = LocalDate.of(2026, 11, 10);
+        var scope = new AccessScope("demo", "101", Set.of(732003L, 732005L));
+        var query = "我那期测苹果折叠屏的视频，最近一周评论区都在吐槽啥？";
+        var prep = new PreparedRequest(query, query, Emotion.UNKNOWN, Set.of(), Set.of(), Intent.OTHER);
+        var searchTool = new ToolDefinition("search_my_videos", "Search author videos", Map.of("type", "object"));
+        var clarifyTool = new ToolDefinition("ask_clarification", "Ask user", Map.of("type", "object"));
+        var task = new PreparedTask(UUID.randomUUID(), query, query, date, "Asia/Shanghai", scope, prep,
+                new Specification("resource.lookup", Map.of("selection_required", true, "semantic_video_lookup", true), Map.of()),
+                Map.of(), Set.of("search_my_videos", "ask_clarification"), Instant.now().plusSeconds(30), 6);
+        var model = new DeepSeekHarnessModel(client, properties, mapper, new PromptCatalog());
+        nativeAnswer = request -> Map.of("tool_calls", List.of(Map.of("id", "call_search_1", "type", "function",
+                "function", Map.of("name", "search_my_videos", "arguments", "{\"query\":\"苹果折叠屏\"}"))));
+
+        var firstContext = new ModelContext(query, date, scope, Set.of("resource-discovery"), List.of(),
+                List.of(searchTool, clarifyTool), 5, false, "", prep, task);
+        model.decide(firstContext, control());
+        assertEquals("search_my_videos", requests.get(0).path("tool_choice").path("function").path("name").asText());
+        String firstContents = java.util.stream.StreamSupport.stream(requests.get(0).path("messages").spliterator(), false)
+                .map(m -> m.path("content").asText()).collect(java.util.stream.Collectors.joining("\n"));
+        assertTrue(firstContents.contains("直接调用 search_my_videos 列出最近的本人视频"));
+        assertFalse(firstContents.contains("严禁传入 query"));
+
+        var emptyCall = new ToolCall("search_my_videos", Map.of("query", "苹果折叠屏"), "call_search_1");
+        var emptyResult = new ToolResult("search_my_videos", Map.of("query", "苹果折叠屏", "items", List.of(), "unfiltered_listing", false), "ev_empty");
+        var secondContext = new ModelContext(query, date, scope, Set.of("resource-discovery"), List.of(emptyResult),
+                List.of(searchTool, clarifyTool), 4, false, "", prep, task, MemoryTypes.View.empty(),
+                List.of(new ToolExchange(emptyCall, emptyResult)));
+        nativeAnswer = request -> Map.of("tool_calls", List.of(Map.of("id", "call_search_2", "type", "function",
+                "function", Map.of("name", "search_my_videos", "arguments", "{\"limit\":10}"))));
+        model.decide(secondContext, control());
+        assertEquals("search_my_videos", requests.get(1).path("tool_choice").path("function").path("name").asText());
+        String secondContents = java.util.stream.StreamSupport.stream(requests.get(1).path("messages").spliterator(), false)
+                .map(m -> m.path("content").asText()).collect(java.util.stream.Collectors.joining("\n"));
+        assertTrue(secondContents.contains("严禁传入 query、start_date、end_date"));
+        assertTrue(secondContents.contains("列出作者全部近期视频"));
     }
 }

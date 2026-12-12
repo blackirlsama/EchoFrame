@@ -2,7 +2,7 @@ package com.tianmu.agent.harness.trace;
 
 /** Stable business taxonomy, independent of legacy span display names. */
 public enum SpanType {
-    RECEIVE_QUERY, PRE_ROUTE, FAQ_LOOKUP, FAQ_DIRECT, INTENT_RECOGNITION, EMOTION_RECOGNITION, QUERY_UNDERSTANDING, CLARIFICATION_CHECK, TASK_READINESS, PREPARATION_MERGE,
+    RECEIVE_QUERY, PRE_ROUTE, FAQ_LOOKUP, FAQ_DIRECT, INTENT_RECOGNITION, EMOTION_RECOGNITION, QUERY_UNDERSTANDING, CLARIFICATION_CHECK, TASK_READINESS, PREPARATION_PLAN, PREPARATION_MERGE,
     MEMORY_LOAD, MEMORY_RECALL, CONTEXT_COMPACT, CONTEXT_BUILD, AGENT_START, LLM_INFERENCE, TOOL_CALL, READ_SKILL,
     ANSWER_READY, TERMINAL_DELIVERY, AGENT_END, FINISH, ERROR;
 
@@ -14,6 +14,7 @@ public enum SpanType {
             case "agent.prepare.clarification" -> CLARIFICATION_CHECK;
             case "agent.prepare.readiness" -> TASK_READINESS;
             case "agent.prepare.merge" -> PREPARATION_MERGE;
+            case "agent.prepare.planner" -> PREPARATION_PLAN;
             case "agent.prepare.faq" -> FAQ_LOOKUP;
             case "agent.deliver.faq" -> FAQ_DIRECT;
             case "agent.prepare.emotion" -> EMOTION_RECOGNITION;
