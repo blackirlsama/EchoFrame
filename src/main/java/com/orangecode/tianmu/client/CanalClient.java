@@ -97,16 +97,9 @@ public class CanalClient implements CommandLineRunner {
 
                 lastActiveTime = System.currentTimeMillis(); // 更新最后活跃时间
 
-                try {
-                    handleMessage(message.getEntries());
-                    canalConnector.ack(batchId);
-                    retryTimes = 0;
-                    retryDelay = INITIAL_RETRY_DELAY;
-                } catch (Exception e) {
-                    log.error("处理消息内容出错，尝试回滚", e);
-                    safeRollback(batchId);
-                    throw e;
-                }
+                processBatch(message);
+                retryTimes = 0;
+                retryDelay = INITIAL_RETRY_DELAY;
 
             } catch (Exception e) {
                 log.error("处理canal消息出错", e);
@@ -134,6 +127,18 @@ public class CanalClient implements CommandLineRunner {
         }
     }
 
+
+    void processBatch(Message message) {
+        long batchId = message.getId();
+        try {
+            handleMessage(message.getEntries());
+            canalConnector.ack(batchId);
+        } catch (Exception e) {
+            log.error("处理 Canal 批次 {} 失败，尝试回滚", batchId, e);
+            safeRollback(batchId);
+            throw e;
+        }
+    }
 
     /**
      * 发送心跳保持连接
@@ -277,15 +282,11 @@ public class CanalClient implements CommandLineRunner {
 
 
     private void insertVideoToEs(Map<String, String> map) {
-        try {
-            VideoEs videoEs = populateVideoEs(map);
-            videoEs.setBulletCount(0);
-            videoEs.setViewCount(0);
-            VideoEs save = videoEsDao.save(videoEs);
-            log.info("ES 插入视频成功: {}", save);
-        } catch (Exception e) {
-            log.error("ES 插入失败: ", e);
-        }
+        VideoEs videoEs = populateVideoEs(map);
+        videoEs.setBulletCount(0);
+        videoEs.setViewCount(0);
+        VideoEs save = videoEsDao.save(videoEs);
+        log.info("ES 插入视频成功: {}", save);
     }
 
     private void handleUpdate(List<CanalEntry.Column> columns, String tableName) {
@@ -306,13 +307,9 @@ public class CanalClient implements CommandLineRunner {
 
 
     private void updateVideo(Map<String, String> map) {
-        try {
-            VideoEs videoEs = populateVideoEs(map);
-            VideoEs save = videoEsDao.save(videoEs);
-            log.info("ES 更新视频成功: {}", save);
-        } catch (Exception e) {
-            log.error("ES 更新视频失败: ", e);
-        }
+        VideoEs videoEs = populateVideoEs(map);
+        VideoEs save = videoEsDao.save(videoEs);
+        log.info("ES 更新视频成功: {}", save);
     }
 
 
@@ -458,12 +455,8 @@ public class CanalClient implements CommandLineRunner {
     }
 
     private void deleteVideoToEs(Map<String, String> map) {
-        try {
-            videoEsDao.deleteById(Long.valueOf(map.get("video_id")));
-            log.info("ES 删除视频成功: {}", map.get("video_id"));
-        } catch (Exception e) {
-            log.error("ES 删除视频成功: ", e);
-        }
+        videoEsDao.deleteById(Long.valueOf(map.get("video_id")));
+        log.info("ES 删除视频成功: {}", map.get("video_id"));
     }
 
 
