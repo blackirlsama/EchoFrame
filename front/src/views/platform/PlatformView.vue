@@ -34,8 +34,14 @@
         ><VideoCamera /><span>稿件管理</span></router-link
       ><router-link to="/platform/upload/video"
         ><Upload /><span>发布视频</span></router-link
-      ><router-link to="/platform/comment"
-        ><ChatDotRound /><span>评论管理</span></router-link
+      ><router-link
+        to="/platform/comment"
+        :class="{ 'router-link-active': isCommentNavActive }"
+        class="comment-nav-link"
+        ><span class="nav-link-main"><ChatDotRound /><span>评论管理</span></span
+        ><span v-if="pendingBadgeText" class="nav-pending-badge">{{
+          pendingBadgeText
+        }}</span></router-link
       ><router-link to="/platform/danmu"
         ><Comment /><span>弹幕管理</span></router-link
       >
@@ -62,6 +68,11 @@ import { ElMessage } from "element-plus";
 import { useUserStore } from "@/store/user";
 import { mapState, mapActions } from "pinia";
 import { fetchLogout } from "@/api/user.js";
+import {
+  fetchCommentWatchVideos,
+  isAbortError,
+  WATCH_UPDATED_EVENT,
+} from "@/api/commentWatch";
 import { mediaUrl } from "@/lib/media";
 import defaultAvatar from "@/assets/img/default-avatar.svg";
 
@@ -79,6 +90,9 @@ export default {
   data() {
     return {
       platformAvatarFailed: false,
+      totalPendingCount: 0,
+      badgeController: null,
+      badgeSeq: 0,
     };
   },
   computed: {
@@ -88,9 +102,70 @@ export default {
         ? mediaUrl(this.user.avatar)
         : defaultAvatar;
     },
+    isCommentNavActive() {
+      const name = this.$route?.name;
+      const path = this.$route?.path || "";
+      return (
+        name === "CommentManage" ||
+        name === "CommentWatch" ||
+        path === "/platform/comment" ||
+        path.startsWith("/platform/comment-watch/")
+      );
+    },
+    pendingBadgeText() {
+      const count = Number(this.totalPendingCount) || 0;
+      if (count <= 0) return "";
+      return count > 99 ? "99+" : String(count);
+    },
+  },
+  watch: {
+    isLogin() {
+      this.refreshWatchBadge();
+    },
+    "user.userId"() {
+      this.platformAvatarFailed = false;
+      this.refreshWatchBadge();
+    },
+  },
+  mounted() {
+    if (typeof window !== "undefined") {
+      window.addEventListener(WATCH_UPDATED_EVENT, this.refreshWatchBadge);
+    }
+    this.refreshWatchBadge();
+  },
+  beforeUnmount() {
+    this.badgeSeq += 1;
+    this.badgeController?.abort();
+    if (typeof window !== "undefined") {
+      window.removeEventListener(WATCH_UPDATED_EVENT, this.refreshWatchBadge);
+    }
   },
   methods: {
     ...mapActions(useUserStore, ["logout"]),
+
+    async refreshWatchBadge() {
+      this.badgeController?.abort();
+      const seq = ++this.badgeSeq;
+      if (!this.isLogin) {
+        this.totalPendingCount = 0;
+        return;
+      }
+      const controller = new AbortController();
+      this.badgeController = controller;
+      try {
+        const res = await fetchCommentWatchVideos({
+          signal: controller.signal,
+          authUserId: this.user?.userId,
+        });
+        if (seq === this.badgeSeq) {
+          this.totalPendingCount = Number(res?.data?.summary?.totalPendingCount) || 0;
+        }
+      } catch (err) {
+        if (!isAbortError(err) && seq === this.badgeSeq) {
+          // Keep existing badge state on transient failure without disrupting navigation
+        }
+      }
+    },
 
     // 退出登录
     async handleLogout() {
@@ -98,6 +173,7 @@ export default {
         const res = await fetchLogout(this.user.userId);
         if (res.code === 200) {
           this.logout();
+          this.totalPendingCount = 0;
           ElMessage.success("退出成功");
         }
       } catch (error) {
@@ -203,17 +279,20 @@ export default {
   object-fit: cover;
 }
 .logout {
-  border: 0;
+  border: 1px solid #e3e7ed;
+  border-radius: 6px;
   background: #fff;
   font: inherit;
   font-size: 13px;
   color: #666d78;
   min-width: 112px;
-  padding: 12px 20px;
+  padding: 10px 18px;
   cursor: pointer;
 }
 .logout:hover {
   color: #b45538;
+  border-color: #f0cfc3;
+  background: #fdf2ee;
 }
 .not-login-text {
   font-size: 12px;
@@ -261,10 +340,29 @@ export default {
   background: #f6f7f9;
   color: #25272b;
 }
+.creator-navigation .comment-nav-link {
+  justify-content: space-between;
+}
+.nav-link-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.nav-pending-badge {
+  background: #d93025;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  line-height: 15px;
+  flex: none;
+}
 .creator-navigation .router-link-active {
-  background: #fcf2ed;
-  color: #a94d31;
-  font-weight: 500;
+  background: #fdf2ee;
+  color: #b45538;
+  font-weight: 600;
 }
 .navigation-divider {
   height: 1px;

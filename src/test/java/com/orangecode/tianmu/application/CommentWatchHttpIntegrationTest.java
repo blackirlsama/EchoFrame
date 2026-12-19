@@ -141,5 +141,23 @@ class CommentWatchHttpIntegrationTest {
             .andExpect(jsonPath("$.code").value(200));
         assertEquals("INVALID", db.queryForObject("SELECT state FROM comment_watch_item WHERE comment_id=?", String.class, deleted));
         assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM comment WHERE parent_comment_id=?", Integer.class, deleted));
+
+        mvc.perform(get("/creator/comment-watch/videos").header("Authorization", author))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.code").value(200))
+            .andExpect(jsonPath("$.data.items[0].videoId").value("10"));
+        mvc.perform(get("/creator/videos/10/comment-watch").param("tab", "history").param("page", "1").header("Authorization", author))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.activeTab").value("history"));
+        mvc.perform(get("/creator/videos/10/comment-watch/pending-impact").header("Authorization", author))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.activePendingCount").value(0));
+        mvc.perform(post("/creator/videos/10/comment-watch/stop").header("Authorization", author))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.state").value("PAUSED"));
+        mvc.perform(get("/creator/comment-watch/adoption-summary").param("videoId", "10").param("range", "7d").header("Authorization", author))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.data.denominator").value(1))
+            .andExpect(jsonPath("$.data.sampleInsufficient").value(true));
     }
 }

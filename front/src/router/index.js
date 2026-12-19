@@ -19,7 +19,7 @@ const routes = [
     component: () => import('@/views/platform/PlatformView.vue'),
     children: [
       { path: '/platform/manuscripts', component: () => import('@/views/platform/children/PlatformManage.vue'), props: { kind: 'videos' }, meta: { requestAuth: true } },
-      { path: '/platform/comment', component: () => import('@/views/platform/children/PlatformManage.vue'), props: { kind: 'COMMENT' }, meta: { requestAuth: true } },
+      { path: '/platform/comment', name: 'CommentManage', component: () => import('@/views/platform/children/CommentManagePortal.vue'), meta: { requestAuth: true } },
       { path: '/platform/comment-watch/:videoId', name: 'CommentWatch', component: () => import('@/views/platform/children/CommentWatchPage.vue'), props: true, meta: { requestAuth: true } },
       { path: '/platform/danmu', component: () => import('@/views/platform/children/PlatformManage.vue'), props: { kind: 'DANMAKU' }, meta: { requestAuth: true } },
       { path: '/platform/home', redirect: '/platform/manuscripts', meta: { requestAuth: true } },
@@ -73,7 +73,7 @@ router.beforeEach(async (to, from, next) => {
   return next();
 });
 router.afterEach((to) => {
-  document.documentElement.classList.toggle('creator-workspace-page', to.name === 'CommentWatch' || ['/history', '/platform/home', '/platform/manuscripts', '/platform/comment', '/platform/danmu'].includes(to.path))
+  document.documentElement.classList.toggle('creator-workspace-page', to.name === 'CommentWatch' || to.name === 'CommentManage' || ['/history', '/platform/home', '/platform/manuscripts', '/platform/comment', '/platform/danmu'].includes(to.path))
   document.documentElement.classList.toggle('home-page', to.name === 'Index')
   document.documentElement.classList.toggle('agent-workspace-page', to.name === 'AgentWorkspace')
   document.documentElement.classList.toggle('trace-workspace-page', to.name === 'TraceWorkspace')

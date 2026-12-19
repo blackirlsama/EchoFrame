@@ -41,6 +41,12 @@ public class CommentWatchInbox {
             """, video);
     }
 
+    // Pause active watch without invalidating existing pending, reviewed, or queued items.
+    public void pause(long video) {
+        if (!enabled) return;
+        db.update("UPDATE comment_watch_plan SET state='PAUSED' WHERE video_id=? AND state='ACTIVE'", video);
+    }
+
     public void commentDeleted(long video, long comment) {
         if (!enabled) return;
         db.update("""

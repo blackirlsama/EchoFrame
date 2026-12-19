@@ -1,6 +1,7 @@
 <script setup>
 /* global defineProps */
 import { ref, watch, onBeforeUnmount } from "vue";
+import { useRouter } from "vue-router";
 import {
   VideoCamera,
   ChatDotRound,
@@ -16,19 +17,46 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import request from "@/lib/request";
 import { useUserStore } from "@/store/user";
 import { mediaUrl } from "@/lib/media";
+import {
+  fetchCommentWatchPendingImpact,
+  formatRemainingHours,
+  isAbortError,
+  notifyCommentWatchUpdated,
+  setVideoCommentWatchEnabled,
+} from "@/api/commentWatch";
 
 const props = defineProps({ kind: { type: String, default: "videos" } });
+const router = useRouter();
 const users = useUserStore();
-const items = ref([]),
-  page = ref(1),
-  hasMore = ref(false),
-  busy = ref(false),
-  error = ref(""),
-  editing = ref(null);
-let controller,
-  generation = 0;
+
+const items = ref([]);
+const page = ref(1);
+const hasMore = ref(false);
+const busy = ref(false);
+const error = ref("");
+const editing = ref(null);
+const statusFilter = ref("all");
+const impactWarning = ref(null);
+const impactSubmitting = ref(false);
+
+const VIDEO_STATUS_TABS = [
+  { id: "all", label: "全部", param: undefined },
+  { id: "published", label: "已发布", param: 2 },
+  { id: "reviewing", label: "审核中", param: 1 },
+  { id: "offline", label: "已下架", param: 0 },
+];
+
+let controller;
+let generation = 0;
+
 const statusText = (value) =>
   ({ 0: "已下架", 1: "审核中", 2: "已发布" }[value] || "状态未知");
+
+function activeStatusParam() {
+  const found = VIDEO_STATUS_TABS.find((tab) => tab.id === statusFilter.value);
+  return found ? found.param : undefined;
+}
+
 async function load() {
   controller?.abort();
   controller = new AbortController();
@@ -42,23 +70,62 @@ async function load() {
     return;
   }
   try {
+    const params =
+      props.kind === "videos"
+        ? {
+            page: page.value,
+            ...(activeStatusParam() !== undefined ? { status: activeStatusParam() } : {}),
+          }
+        : { page: page.value, source: props.kind };
     const result = await request({
       url: props.kind === "videos" ? "/creator/videos" : "/creator/feedback",
-      params: { page: page.value, source: props.kind },
+      params,
       signal: controller.signal,
+      authUserId: users.user?.userId,
     });
     if (version === generation) {
       items.value = result.data.items;
       hasMore.value = result.data.hasMore;
     }
   } catch (failure) {
-    if (version === generation)
+    if (!isAbortError(failure) && version === generation) {
       error.value = typeof failure === "string" ? failure : "加载失败，请重试";
+    }
   } finally {
     if (version === generation) busy.value = false;
   }
 }
-async function mutate(action, confirmation) {
+
+function selectStatusTab(tabId) {
+  if (statusFilter.value === tabId) return;
+  statusFilter.value = tabId;
+  page.value = 1;
+  load();
+}
+
+async function executeMutation(action, successText = "已保存") {
+  const version = generation;
+  if (!users.isLogin) return;
+  busy.value = true;
+  try {
+    await action(controller.signal);
+    if (version === generation) {
+      ElMessage.success(successText);
+      notifyCommentWatchUpdated();
+      await load();
+    }
+  } catch (failure) {
+    if (!isAbortError(failure) && version === generation) {
+      ElMessage.error(
+        typeof failure === "string" ? failure : "操作失败，请刷新后重试"
+      );
+    }
+  } finally {
+    if (version === generation) busy.value = false;
+  }
+}
+
+async function mutateWithNormalConfirm(action, confirmation, successText = "已保存") {
   const version = generation;
   if (busy.value) return;
   if (confirmation) {
@@ -73,66 +140,202 @@ async function mutate(action, confirmation) {
     }
   }
   if (version !== generation || !users.isLogin) return;
+  await executeMutation(action, successText);
+}
+
+async function guardVideoMutation({ videoId, title, mode, normalConfirmation, action }) {
+  if (busy.value || impactSubmitting.value) return;
+  const version = generation;
   busy.value = true;
+  let activePendingCount = 0;
   try {
-    await action(controller.signal);
-    if (version === generation) {
-      ElMessage.success("已保存");
-      await load();
-    }
+    const res = await fetchCommentWatchPendingImpact(videoId, {
+      signal: controller?.signal,
+      authUserId: users.user?.userId,
+    });
+    activePendingCount = Number(res?.data?.activePendingCount) || 0;
   } catch (failure) {
-    if (version === generation)
-      ElMessage.error(
-        typeof failure === "string" ? failure : "操作失败，请刷新后重试"
-      );
+    if (isAbortError(failure) || version !== generation) return;
+    ElMessage.error(
+      typeof failure === "string" ? failure : "校验评论值守待办失败，请重试"
+    );
+    busy.value = false;
+    return;
+  }
+  busy.value = false;
+  if (version !== generation) return;
+
+  if (activePendingCount > 0) {
+    impactWarning.value = {
+      videoId: String(videoId),
+      title: title || "",
+      mode,
+      count: activePendingCount,
+      action,
+    };
+    return;
+  }
+
+  await mutateWithNormalConfirm(action, normalConfirmation);
+}
+
+function impactModalTitle(modal) {
+  if (!modal) return "";
+  if (modal.mode === "unpublish") {
+    return `下架将作废 ${modal.count} 条未发值守待办`;
+  }
+  if (modal.mode === "delete") {
+    return `删除将作废 ${modal.count} 条未发值守待办`;
+  }
+  return `修改将作废 ${modal.count} 条未发值守待办`;
+}
+
+function impactForceLabel(modal) {
+  if (!modal) return "仍要执行";
+  if (modal.mode === "unpublish") return "仍要下架";
+  if (modal.mode === "delete") return "仍要删除";
+  return "仍要保存";
+}
+
+function impactBodyDesc(modal) {
+  if (!modal) return "";
+  if (modal.mode === "unpublish") {
+    return "下架已发布稿件后观众将无法观看";
+  }
+  if (modal.mode === "delete") {
+    return "删除这份稿件后视频与评论关联记录将被移除";
+  }
+  return "修改已发布稿件后将重新进入审核";
+}
+
+function closeImpactModal() {
+  if (impactSubmitting.value) return;
+  impactWarning.value = null;
+}
+
+function handlePendingFirst() {
+  if (!impactWarning.value || impactSubmitting.value) return;
+  const targetVideoId = impactWarning.value.videoId;
+  impactWarning.value = null;
+  editing.value = null;
+  router?.push({
+    name: "CommentWatch",
+    params: { videoId: String(targetVideoId) },
+  });
+}
+
+async function confirmForceMutation() {
+  if (!impactWarning.value || impactSubmitting.value) return;
+  const current = impactWarning.value;
+  impactSubmitting.value = true;
+  try {
+    await executeMutation(current.action);
+    impactWarning.value = null;
+    editing.value = null;
   } finally {
-    if (version === generation) busy.value = false;
+    impactSubmitting.value = false;
   }
 }
+
 function save() {
+  if (!editing.value) return;
   const input = { ...editing.value };
-  return mutate(
-    (signal) =>
-      request({
-        url: `/creator/videos/${input.videoId}`,
-        method: "PATCH",
-        data: input,
-        signal,
-      }),
-    input.status === 2 ? "修改已发布稿件后将重新进入审核，确认保存？" : ""
-  );
+  const patchAction = (signal) =>
+    request({
+      url: `/creator/videos/${encodeURIComponent(String(input.videoId))}`,
+      method: "PATCH",
+      data: input,
+      signal,
+      authUserId: users.user?.userId,
+    });
+  if (input.status === 2) {
+    return guardVideoMutation({
+      videoId: input.videoId,
+      title: input.expectedTitle || input.title,
+      mode: "edit",
+      normalConfirmation: "修改已发布稿件后将重新进入审核，确认保存？",
+      action: patchAction,
+    });
+  }
+  return mutateWithNormalConfirm(patchAction, "");
 }
+
 function changeStatus(item) {
-  return mutate(
+  const statusAction = (signal) =>
+    request({
+      url: `/creator/videos/${encodeURIComponent(String(item.videoId))}/status`,
+      method: "PUT",
+      data: {
+        expectedStatus: item.status,
+        status: item.status === 2 ? 0 : 1,
+      },
+      signal,
+      authUserId: users.user?.userId,
+    });
+  if (item.status === 2) {
+    return guardVideoMutation({
+      videoId: item.videoId,
+      title: item.title,
+      mode: "unpublish",
+      normalConfirmation: "下架后观众将无法观看，确认下架？",
+      action: statusAction,
+    });
+  }
+  return mutateWithNormalConfirm(statusAction, "确认重新提交审核？");
+}
+
+function remove(item) {
+  if (props.kind === "videos") {
+    const deleteAction = (signal) =>
+      request({
+        url: `/creator/videos/${encodeURIComponent(String(item.videoId))}`,
+        method: "DELETE",
+        signal,
+        authUserId: users.user?.userId,
+      });
+    return guardVideoMutation({
+      videoId: item.videoId,
+      title: item.title,
+      mode: "delete",
+      normalConfirmation: "确认删除这份稿件？",
+      action: deleteAction,
+    });
+  }
+
+  const url = `/creator/feedback/${encodeURIComponent(String(props.kind))}/${encodeURIComponent(String(item.itemId))}`;
+  return mutateWithNormalConfirm(
     (signal) =>
       request({
-        url: `/creator/videos/${item.videoId}/status`,
-        method: "PUT",
-        data: {
-          expectedStatus: item.status,
-          status: item.status === 2 ? 0 : 1,
-        },
+        url,
+        method: "DELETE",
         signal,
+        authUserId: users.user?.userId,
       }),
-    item.status === 2
-      ? "下架后观众将无法观看，确认下架？"
-      : "确认重新提交审核？"
-  );
-}
-function remove(item) {
-  const url =
-    props.kind === "videos"
-      ? `/creator/videos/${item.videoId}`
-      : `/creator/feedback/${props.kind}/${item.itemId}`;
-  return mutate(
-    (signal) => request({ url, method: "DELETE", signal }),
-    props.kind === "videos"
-      ? "确认删除这份稿件？"
-      : props.kind === "COMMENT"
+    props.kind === "COMMENT"
       ? "确认删除这条评论及其所有回复？"
       : "确认删除这条弹幕？"
   );
 }
+
+async function enableWatch(item) {
+  if (busy.value) return;
+  await executeMutation(
+    (signal) =>
+      setVideoCommentWatchEnabled(item.videoId, true, {
+        signal,
+        authUserId: users.user?.userId,
+      }),
+    "已开启 72 小时评论值守"
+  );
+}
+
+function goWatchPage(videoId) {
+  router?.push({
+    name: "CommentWatch",
+    params: { videoId: String(videoId) },
+  });
+}
+
 function edit(item) {
   editing.value = {
     ...item,
@@ -141,18 +344,23 @@ function edit(item) {
     expectedDescription: item.description || "",
   };
 }
+
 function navigate(delta) {
   page.value += delta;
   load();
 }
+
 watch(
   () => [props.kind, users.user.userId, users.isLogin],
   () => {
     page.value = 1;
+    statusFilter.value = "all";
+    impactWarning.value = null;
     load();
   },
   { immediate: true }
 );
+
 onBeforeUnmount(() => {
   generation++;
   controller?.abort();
@@ -172,29 +380,29 @@ onBeforeUnmount(() => {
               : "弹幕管理"
           }}
         </h1>
-        <p>
-          {{
-            kind === "videos"
-              ? "每一份创作，都在这里"
-              : kind === "COMMENT"
-              ? "看看观众留下了什么"
-              : "管理视频中的即时反馈"
-          }}
-        </p>
       </div>
       <router-link class="publish-action" to="/platform/upload/video"
         ><Plus />发布新视频</router-link
       >
     </header>
     <div class="manage-tabbar">
-      <span class="manage-current">{{
-        kind === "videos"
-          ? "全部稿件"
-          : kind === "COMMENT"
-          ? "全部评论"
-          : "全部弹幕"
-      }}</span
-      ><span v-if="!busy && items.length" class="page-count"
+      <div v-if="kind === 'videos'" class="status-seg-group" role="group" aria-label="稿件状态筛选">
+        <button
+          v-for="tab in VIDEO_STATUS_TABS"
+          :key="tab.id"
+          type="button"
+          class="status-seg-btn"
+          :class="{ active: statusFilter === tab.id }"
+          :aria-pressed="statusFilter === tab.id"
+          @click="selectStatusTab(tab.id)"
+        >
+          {{ tab.label }}
+        </button>
+      </div>
+      <span v-else class="manage-current">{{
+        kind === "COMMENT" ? "全部评论" : "全部弹幕"
+      }}</span>
+      <span v-if="!busy && items.length" class="page-count"
         >本页 {{ items.length }} {{ kind === "videos" ? "份稿件" : "条" }}</span
       >
     </div>
@@ -206,30 +414,21 @@ onBeforeUnmount(() => {
       <VideoCamera />
       <h2>暂时无法加载内容</h2>
       <p>{{ error }}</p>
-      <button class="text-action" type="button" @click="load">重试</button>
+      <button class="action-btn" type="button" @click="load">重试</button>
     </div>
     <div v-else-if="!items.length" class="manage-empty">
       <VideoCamera v-if="kind === 'videos'" /><ChatDotRound v-else />
       <h2>
         {{
           kind === "videos"
-            ? "还没有稿件"
+            ? "还没有符合条件的稿件"
             : kind === "COMMENT"
             ? "还没有收到评论"
             : "还没有收到弹幕"
         }}
       </h2>
-      <p>
-        {{
-          page > 1
-            ? "这一页没有更多内容了"
-            : kind === "videos"
-            ? "上传一段视频，开始你的第一份创作"
-            : "观众的反馈会出现在这里"
-        }}
-      </p>
       <router-link
-        v-if="kind === 'videos'"
+        v-if="kind === 'videos' && statusFilter === 'all'"
         class="publish-action"
         to="/platform/upload/video"
         ><Plus />发布视频</router-link
@@ -237,7 +436,7 @@ onBeforeUnmount(() => {
     </div>
     <template v-else>
       <div v-if="kind === 'videos'" class="manuscript-columns">
-        <span>视频信息</span><span>状态</span><span>操作</span>
+        <span>视频信息</span><span>状态</span><span>评论值守</span><span>操作</span>
       </div>
       <ul class="manage-items">
         <li
@@ -276,22 +475,80 @@ onBeforeUnmount(() => {
                 ><i />{{ statusText(item.status) }}</span
               >
             </div>
+            <div class="manuscript-watch">
+              <template v-if="item.status === 2">
+                <button
+                  v-if="!item.watchState || item.watchState === 'NONE' || item.watchState === 'STOPPED'"
+                  type="button"
+                  class="action-btn"
+                  :disabled="busy"
+                  @click="enableWatch(item)"
+                >
+                  开启值守
+                </button>
+                <button
+                  v-else-if="item.watchState === 'ACTIVE'"
+                  type="button"
+                  class="badge-combo"
+                  @click="goWatchPage(item.videoId)"
+                >
+                  <span>值守中 · {{ formatRemainingHours(item.watchEndsAt) }}</span>
+                  <span
+                    v-if="item.watchPendingCount > 0"
+                    class="badge-combo-dot"
+                    :class="item.watchUrgentCount > 0 ? 'red' : 'green'"
+                  >{{ item.watchPendingCount }}</span>
+                </button>
+                <button
+                  v-else-if="item.watchState === 'PAUSED'"
+                  type="button"
+                  class="badge-combo badge-paused"
+                  @click="goWatchPage(item.videoId)"
+                >
+                  <span>已暂停</span>
+                  <span
+                    v-if="item.watchPendingCount > 0"
+                    class="badge-combo-dot"
+                    :class="item.watchUrgentCount > 0 ? 'red' : 'green'"
+                  >{{ item.watchPendingCount }}</span>
+                </button>
+                <button
+                  v-else-if="item.watchState === 'ENDED' && item.watchPendingCount > 0"
+                  type="button"
+                  class="badge-combo badge-amber"
+                  @click="goWatchPage(item.videoId)"
+                >
+                  <span>待处理</span>
+                  <span
+                    class="badge-combo-dot"
+                    :class="item.watchUrgentCount > 0 ? 'red' : 'green'"
+                  >{{ item.watchPendingCount }}</span>
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="badge-combo badge-ended"
+                  @click="goWatchPage(item.videoId)"
+                >
+                  <span>72h 已结束</span>
+                </button>
+              </template>
+              <span v-else class="watch-not-applicable">—</span>
+            </div>
             <div class="manuscript-actions">
-              <router-link
-                v-if="item.status === 2"
-                class="watch-action"
-                :to="{ name: 'CommentWatch', params: { videoId: item.videoId } }"
-              >评论值守</router-link>
-              <button class="edit-action" :disabled="busy" @click="edit(item)">
+              <button type="button" class="action-btn edit-action" :disabled="busy" @click="edit(item)">
                 <EditPen />编辑</button
               ><button
                 v-if="item.status === 0 || item.status === 2"
+                type="button"
+                class="action-btn"
                 :disabled="busy"
                 @click="changeStatus(item)"
               >
                 {{ item.status === 2 ? "下架" : "提交审核" }}</button
               ><button
-                class="delete-action"
+                type="button"
+                class="action-btn delete-action"
                 :disabled="busy"
                 @click="remove(item)"
               >
@@ -324,7 +581,8 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <button
-              class="feedback-delete"
+              type="button"
+              class="action-btn feedback-delete"
               :disabled="busy"
               @click="remove(item)"
             >
@@ -337,13 +595,14 @@ onBeforeUnmount(() => {
       </ul>
     </template>
     <footer v-if="items.length || page > 1" class="manage-pagination">
-      <button :disabled="busy || page <= 1" @click="navigate(-1)">
+      <button type="button" class="action-btn" :disabled="busy || page <= 1" @click="navigate(-1)">
         <ArrowLeft />上一页</button
       ><span>{{ page }}</span
-      ><button :disabled="busy || !hasMore" @click="navigate(1)">
+      ><button type="button" class="action-btn" :disabled="busy || !hasMore" @click="navigate(1)">
         下一页<ArrowRight />
       </button>
     </footer>
+
     <el-dialog
       :model-value="!!editing"
       title="编辑稿件"
@@ -370,16 +629,69 @@ onBeforeUnmount(() => {
         </label>
         <p v-if="editing.status === 2">已发布稿件修改后会重新进入审核。</p>
         <div class="edit-form-actions">
-          <button :disabled="busy" type="button" @click="editing = null">
+          <button :disabled="busy || impactSubmitting" type="button" @click="editing = null">
             取消</button
-          ><button class="save-edit" :disabled="busy" type="submit">
+          ><button class="save-edit" :disabled="busy || impactSubmitting" type="submit">
             保存
           </button>
         </div>
       </form>
     </el-dialog>
+
+    <div
+      v-if="impactWarning"
+      class="impact-modal-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="impact-modal-title"
+      @click.self="closeImpactModal"
+    >
+      <div class="impact-modal-box">
+        <div class="impact-warn-head">
+          <div class="impact-warn-icon" aria-hidden="true">!</div>
+          <div>
+            <h3 id="impact-modal-title" class="impact-warn-title">
+              {{ impactModalTitle(impactWarning) }}
+            </h3>
+            <div v-if="impactWarning.title" class="impact-warn-sub">
+              {{ impactWarning.title }}
+            </div>
+          </div>
+        </div>
+        <div class="impact-warn-body">
+          {{ impactBodyDesc(impactWarning) }}，同时会<strong>停止当前评论值守，尚未发送的 {{ impactWarning.count }} 条待处理记录将全部失效无法发出</strong>。
+        </div>
+        <div class="impact-modal-actions">
+          <button
+            type="button"
+            class="impact-btn impact-btn-primary"
+            :disabled="impactSubmitting"
+            @click="handlePendingFirst"
+          >
+            先处理这 {{ impactWarning.count }} 条
+          </button>
+          <button
+            type="button"
+            class="impact-btn"
+            :disabled="impactSubmitting"
+            @click="closeImpactModal"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="impact-btn impact-btn-danger"
+            :disabled="busy || impactSubmitting"
+            @click="confirmForceMutation"
+          >
+            {{ impactForceLabel(impactWarning) }}
+          </button>
+        </div>
+      </div>
+    </div>
   </section>
 </template>
+
 <style scoped>
 .creator-manage {
   font-family: "Harmony Font", "Microsoft YaHei", sans-serif;
@@ -393,18 +705,12 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   align-items: center;
   gap: 24px;
-  margin-bottom: 28px;
+  margin-bottom: 20px;
 }
 .manage-heading h1 {
   font-size: 24px;
   font-weight: 500;
   line-height: 32px;
-  margin: 0 0 6px;
-}
-.manage-heading p {
-  font-size: 13px;
-  line-height: 20px;
-  color: #727985;
   margin: 0;
 }
 .publish-action {
@@ -432,8 +738,41 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  height: 48px;
+  min-height: 48px;
+  padding-bottom: 10px;
   border-bottom: 1px solid #e9ecf0;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.status-seg-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: #f1f3f6;
+  border: 1px solid #dfe4ec;
+  border-radius: 7px;
+}
+.status-seg-btn {
+  font: inherit;
+  font-size: 13px;
+  color: #525965;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  padding: 5px 12px;
+  cursor: pointer;
+}
+.status-seg-btn:hover {
+  background: rgba(255, 255, 255, 0.72);
+  color: #181b20;
+}
+.status-seg-btn.active {
+  background: #ffffff;
+  color: var(--manage-accent);
+  border-color: #dce1ea;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
 }
 .manage-current {
   align-self: stretch;
@@ -451,11 +790,11 @@ onBeforeUnmount(() => {
 }
 .manuscript-columns {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 100px 168px;
-  gap: 24px;
+  grid-template-columns: minmax(0, 1fr) 92px 158px 200px;
+  gap: 20px;
   background: #fafbfc;
   padding: 12px 16px;
-  margin-top: 20px;
+  margin-top: 16px;
   font-size: 12px;
   color: #727985;
   border-radius: 4px;
@@ -470,10 +809,10 @@ onBeforeUnmount(() => {
 }
 .manuscript-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 100px 168px;
-  gap: 24px;
+  grid-template-columns: minmax(0, 1fr) 92px 158px 200px;
+  gap: 20px;
   align-items: center;
-  padding: 24px 16px;
+  padding: 22px 16px;
   border-bottom: 1px solid #f0f2f5;
 }
 .manuscript-content {
@@ -562,54 +901,123 @@ onBeforeUnmount(() => {
 .status-1 {
   color: #9a7637;
 }
+.manuscript-watch {
+  display: flex;
+  align-items: center;
+}
+.watch-not-applicable {
+  color: #9ca3af;
+  font-size: 12px;
+}
+.badge-combo {
+  font: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid #f0cfc3;
+  background: #fdf2ee;
+  color: #b45538;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.badge-combo:hover {
+  background: #fae6de;
+  border-color: #e5b7a5;
+}
+.badge-combo.badge-paused {
+  background: #f3f4f6;
+  border-color: #d1d5db;
+  color: #4b5563;
+}
+.badge-combo.badge-paused:hover {
+  background: #e5e7eb;
+}
+.badge-combo.badge-amber {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #b45309;
+}
+.badge-combo.badge-amber:hover {
+  background: #fef3c7;
+}
+.badge-combo.badge-ended {
+  background: #eef1f5;
+  border-color: #dce1ea;
+  color: #525965;
+}
+.badge-combo.badge-ended:hover {
+  background: #e2e7ef;
+}
+.badge-combo-dot {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #ffffff;
+  line-height: 15px;
+}
+.badge-combo-dot.red {
+  background: #d93025;
+}
+.badge-combo-dot.green {
+  background: #15803d;
+}
 .manuscript-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px 14px;
+  gap: 6px;
 }
-.creator-manage button {
+.action-btn {
   font: inherit;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
   cursor: pointer;
-  background: none;
-  border: 0;
-  color: #66707d;
-  border-radius: 5px;
-  padding: 5px 0;
+  background: #ffffff;
+  border: 1px solid #cdd4e0;
+  color: #25272b;
+  border-radius: 6px;
+  padding: 5px 10px;
   font-size: 12px;
   white-space: nowrap;
 }
-.creator-manage button svg {
-  width: 15px;
-  height: 15px;
+.action-btn svg {
+  width: 14px;
+  height: 14px;
 }
-.creator-manage button:disabled {
-  opacity: 0.4;
-  cursor: default;
+.action-btn:hover:not(:disabled) {
+  background: #f5f7fa;
+  border-color: #b4becf;
 }
-.creator-manage .edit-action {
+.action-btn:disabled {
+  opacity: 0.44;
+  cursor: not-allowed;
+}
+.edit-action {
   color: var(--manage-accent);
+  border-color: #f0cfc3;
+  background: #fdf2ee;
 }
-.creator-manage .watch-action {
-  color: var(--manage-accent);
-  font-size: 13px;
-  text-decoration: none;
-  white-space: nowrap;
+.edit-action:hover:not(:disabled) {
+  background: #fae6de;
+  border-color: #e5b7a5;
 }
-.watch-action:hover {
-  text-decoration: underline;
+.delete-action,
+.feedback-delete {
+  color: #d93025;
+  border-color: #f5a8a1;
 }
-.creator-manage .delete-action:hover,
-.creator-manage .feedback-delete:hover {
-  color: #ae4f42;
-}
-.manuscript-actions button:hover {
-  text-decoration: underline;
+.delete-action:hover:not(:disabled),
+.feedback-delete:hover:not(:disabled) {
+  background: #fef2f2;
+  border-color: #ef867c;
 }
 .manage-pagination {
   display: flex;
@@ -617,10 +1025,6 @@ onBeforeUnmount(() => {
   justify-content: center;
   gap: 16px;
   margin-top: 28px;
-}
-.manage-pagination button {
-  padding: 7px 12px;
-  border: 1px solid #e2e6ed;
 }
 .manage-pagination > span {
   font-size: 13px;
@@ -702,13 +1106,8 @@ onBeforeUnmount(() => {
   height: 13px;
   width: 13px;
 }
-.creator-manage .feedback-delete {
+.feedback-delete {
   align-self: center;
-  color: #8a929e;
-  padding: 6px 8px;
-}
-.feedback-delete span {
-  font-size: 12px;
 }
 .manage-empty {
   display: flex;
@@ -808,13 +1207,125 @@ onBeforeUnmount(() => {
   border-radius: 6px;
   cursor: pointer;
   padding: 8px 20px;
-  border: 1px solid #dfe3e9;
+  border: 1px solid #cdd4e0;
+  background: #ffffff;
+  color: #25272b;
   font-size: 13px;
+}
+.edit-form-actions button:hover:not(:disabled) {
+  background: #f5f7fa;
 }
 .edit-form-actions .save-edit {
   color: #fff;
   background: var(--manage-accent);
   border-color: var(--manage-accent);
+}
+.edit-form-actions .save-edit:hover:not(:disabled) {
+  background: #9f462b;
+}
+.impact-modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.48);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 3000;
+  padding: 16px;
+}
+.impact-modal-box {
+  width: 100%;
+  max-width: 500px;
+  background: #ffffff;
+  border-radius: 10px;
+  border: 2px solid #fca5a5;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.24);
+  padding: 20px 22px;
+  box-sizing: border-box;
+}
+.impact-warn-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.impact-warn-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: #fef2f2;
+  color: #d93025;
+  border: 1px solid #fecaca;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 17px;
+  flex-shrink: 0;
+}
+.impact-warn-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #991b1b;
+}
+.impact-warn-sub {
+  font-size: 12px;
+  color: #7f1d1d;
+  margin-top: 2px;
+}
+.impact-warn-body {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 7px;
+  padding: 10px 12px;
+  font-size: 13px;
+  color: #7f1d1d;
+  line-height: 1.55;
+  margin-bottom: 16px;
+}
+.impact-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.impact-btn {
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 6px 14px;
+  border-radius: 6px;
+  border: 1px solid #cdd4e0;
+  background: #ffffff;
+  color: #181b20;
+  cursor: pointer;
+}
+.impact-btn:hover:not(:disabled) {
+  background: #f5f7fa;
+}
+.impact-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.impact-btn-primary {
+  background: #b45538;
+  border-color: #b45538;
+  color: #ffffff;
+}
+.impact-btn-primary:hover:not(:disabled) {
+  background: #9f462b;
+  border-color: #9f462b;
+}
+.impact-btn-danger {
+  background: #ffffff;
+  border-color: #f5a8a1;
+  color: #d93025;
+}
+.impact-btn-danger:hover:not(:disabled) {
+  background: #fef2f2;
+  border-color: #ef867c;
 }
 :global(.creator-edit-dialog) {
   background: #fff !important;
@@ -831,30 +1342,13 @@ onBeforeUnmount(() => {
   }
   .manuscript-row,
   .manuscript-columns {
-    grid-template-columns: minmax(0, 1fr) 80px 136px;
-    gap: 16px;
-  }
-  .manuscript-actions {
-    gap: 8px;
+    grid-template-columns: minmax(0, 1fr) 80px 142px 176px;
+    gap: 14px;
   }
 }
 @media (max-width: 699px) {
   .creator-manage {
     padding: 24px 16px;
-  }
-  .manage-heading {
-    gap: 12px;
-    margin-bottom: 20px;
-  }
-  .manage-heading h1 {
-    font-size: 22px;
-  }
-  .manage-heading p {
-    font-size: 12px;
-  }
-  .publish-action {
-    padding: 8px 12px;
-    font-size: 12px;
   }
   .manuscript-columns {
     display: none;
@@ -866,69 +1360,15 @@ onBeforeUnmount(() => {
     gap: 12px;
   }
   .manuscript-content {
-    grid-column: 1/-1;
+    grid-column: 1 / -1;
     gap: 12px;
   }
   .manuscript-cover {
     width: 124px;
   }
-  .manuscript-description {
-    margin-bottom: 4px;
-  }
-  .manuscript-info h2 {
-    font-size: 13px;
-    line-height: 20px;
-    margin-bottom: 4px;
-  }
-  .manuscript-date {
-    font-size: 10px;
-  }
-  .manuscript-state {
-    padding-left: 0;
-  }
   .manuscript-actions {
+    grid-column: 1 / -1;
     justify-content: flex-end;
-    flex-wrap: wrap;
-    gap: 12px;
-  }
-  .status-label {
-    font-size: 11px;
-  }
-  .feedback-row {
-    gap: 10px;
-    padding: 20px 0;
-    position: relative;
-  }
-  .feedback-avatar {
-    height: 28px;
-    width: 28px;
-    font-size: 12px;
-  }
-  .feedback-author {
-    flex-wrap: wrap;
-    gap: 2px 12px;
-    padding-right: 20px;
-  }
-  .feedback-content {
-    font-size: 13px;
-    line-height: 21px;
-  }
-  .feedback-delete {
-    position: absolute;
-    top: 20px;
-    right: 0;
-  }
-  .feedback-delete span {
-    display: none;
-  }
-  .feedback-context {
-    font-size: 11px;
-  }
-  .feedback-position {
-    margin-left: 2px;
-  }
-  .manage-empty {
-    min-height: 280px;
   }
 }
 </style>
